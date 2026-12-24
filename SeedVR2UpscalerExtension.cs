@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Linq;
+using System.Text.RegularExpressions;
 using FreneticUtilities.FreneticExtensions;
 using Newtonsoft.Json.Linq;
 using SwarmUI.Accounts;
@@ -93,10 +94,12 @@ public class SeedVR2UpscalerExtension : Extension
     /// <summary>Internal marker parameter indicating the image-upscaler subgroup is enabled.</summary>
     public static T2IRegisteredParam<bool> SeedVR2UseImageUpscalerNode;
 
-    /// <summary>Registered parameter for SeedVR2 video file path (for upscaling existing videos).</summary>
+    /// <summary>Registered parameter for upscaling an existing video. Requests give this as a path or data URL,
+    /// <see cref="PrepareFileUpscaleInput"/> then replaces that with the loaded <see cref="MediaFile"/>.</summary>
     public static T2IRegisteredParam<string> SeedVR2VideoFile;
 
-    /// <summary>Registered parameter for SeedVR2 image file path (for upscaling existing images).</summary>
+    /// <summary>Registered parameter for upscaling an existing image. Requests give this as a path or data URL,
+    /// <see cref="PrepareFileUpscaleInput"/> then replaces that with the loaded <see cref="MediaFile"/>.</summary>
     public static T2IRegisteredParam<string> SeedVR2ImageFile;
 
     /// <summary>Registered parameter for which pipeline stage SeedVR2 upscaling runs at in multi-stage (T2I→I2V) workflows.</summary>
@@ -135,8 +138,8 @@ public class SeedVR2UpscalerExtension : Extension
     /// <summary>Supported model file extensions for discovery.</summary>
     private static readonly string[] SupportedModelExtensions = [".safetensors", ".gguf"];
 
-    /// <summary>Temporary storage for source EXIF profiles, keyed by request ID. Avoids serialization into image metadata.</summary>
-    private static readonly ConcurrentDictionary<long, byte[]> PendingSourceExif = new();
+    /// <summary>Temporary storage for source EXIF profiles, keyed by <see cref="GetPendingKey"/>. Avoids serialization into image metadata.</summary>
+    private static readonly ConcurrentDictionary<string, (byte[] Exif, long ExpiresAt)> PendingSourceExif = new();
 
     /// <summary>Temporary storage for a source image's global CIELAB statistics, used to re-harmonize tiled
     /// SeedVR2 upscales (which have per-tile color correction disabled - see
@@ -146,31 +149,33 @@ public class SeedVR2UpscalerExtension : Extension
     /// across different users.</summary>
     private static readonly ConcurrentDictionary<string, (SeedVR2ColorMatch.LabStats Stats, long ExpiresAt)> PendingColorMatch = new();
 
-    /// <summary>How long a <see cref="PendingColorMatch"/> entry stays valid before being treated as
-    /// abandoned (eg a request that errored before its PostBatchEvent fired), in milliseconds.</summary>
-    private const long PendingColorMatchTimeoutMs = 30 * 60 * 1000;
+    /// <summary>How long a <see cref="PendingColorMatch"/> or <see cref="PendingSourceExif"/> entry stays valid before being
+    /// treated as abandoned (eg a request that errored before its PostBatchEvent fired), in milliseconds.</summary>
+    private const long PendingEntryTimeoutMs = 30 * 60 * 1000;
 
     /// <summary>Tracks workflow generators where the pre-video image upscale (priority 6) actually ran, so priority 15 can skip.</summary>
     private static readonly ConditionalWeakTable<WorkflowGenerator, object> PreVideoUpscaleRan = new();
 
-    /// <summary>Builds the <see cref="PendingColorMatch"/> key for a given input, or null if it has no user session.</summary>
+    /// <summary>Builds the <see cref="PendingColorMatch"/> and <see cref="PendingSourceExif"/> key for a given input, or null if it has no user session.</summary>
     /// <param name="input">The user input to key on.</param>
-    private static string GetColorMatchKey(T2IParamInput input)
+    private static string GetPendingKey(T2IParamInput input)
     {
         string userId = input?.SourceSession?.User?.UserID;
         return userId is null ? null : $"{userId}:{input.UserRequestId}";
     }
 
-    /// <summary>Drops abandoned <see cref="PendingColorMatch"/> entries, eg from generations that errored before PostBatchEvent fired.</summary>
-    private static void PruneStalePendingColorMatch()
+    /// <summary>Drops abandoned entries from a pending-data map, eg from generations that errored before PostBatchEvent fired.</summary>
+    /// <param name="pending">The map to prune, either <see cref="PendingColorMatch"/> or <see cref="PendingSourceExif"/>.</param>
+    /// <param name="label">Name of the map's feature, for logging.</param>
+    private static void PruneStalePending<T>(ConcurrentDictionary<string, (T Data, long ExpiresAt)> pending, string label)
     {
         long now = Environment.TickCount64;
-        foreach (KeyValuePair<string, (SeedVR2ColorMatch.LabStats Stats, long ExpiresAt)> entry in PendingColorMatch)
+        foreach (KeyValuePair<string, (T Data, long ExpiresAt)> entry in pending)
         {
             if (entry.Value.ExpiresAt < now)
             {
-                PendingColorMatch.TryRemove(entry.Key, out _);
-                Logs.Debug($"SeedVR2 ColorMatch: Pruned stale entry {entry.Key}");
+                pending.TryRemove(entry.Key, out _);
+                Logs.Debug($"SeedVR2 {label}: Pruned stale entry {entry.Key}");
             }
         }
     }
@@ -553,35 +558,50 @@ public class SeedVR2UpscalerExtension : Extension
             SeedVR2ImageBlendingMethod) = SeedVR2ImageUpscaler.RegisterParams(SeedVR2ImageUpscalerGroup);
 
         // Hidden parameters - used internally by the SeedVR2 Upscale button in output history
-        // VisibleNormally: false hides them from the UI
+        // VisibleNormally: false hides them from the UI, but the frontend still submits them as "" with every generation,
+        // so IgnoreIf: "" is needed to drop them (otherwise they'd add the 'seedvr2_upscaler' backend requirement).
+        // The value is a source file for one single request, so keep it out of metadata, 'Reuse Parameters', and saved UI state.
+        // ImageAlwaysB64 matters once PrepareFileUpscaleInput has loaded the file: it stops core from uploading or resizing the image as if it was an init image.
         SeedVR2VideoFile = T2IParamTypes.Register<string>(new(
             "SeedVR2 Video File",
             "Internal parameter for video file upscaling.",
             "",
+            IgnoreIf: "",
             FeatureFlag: "seedvr2_upscaler",
             ChangeWeight: 2,
-            VisibleNormally: false
+            VisibleNormally: false,
+            HideFromMetadata: true,
+            Nonreusable: true,
+            DoNotSave: true,
+            ImageAlwaysB64: true
         ));
 
         SeedVR2ImageFile = T2IParamTypes.Register<string>(new(
             "SeedVR2 Image File",
             "Internal parameter for image file upscaling.",
             "",
+            IgnoreIf: "",
             FeatureFlag: "seedvr2_upscaler",
             ChangeWeight: 2,
-            VisibleNormally: false
+            VisibleNormally: false,
+            HideFromMetadata: true,
+            Nonreusable: true,
+            DoNotSave: true,
+            ImageAlwaysB64: true
         ));
 
+        // Loads the source of a file upscale, and drops everything unrelated to it from the request
+        T2IParamInput.LateSpecialParameterHandlers.Add(PrepareFileUpscaleInput);
+
         // Add workflow generation steps
-        // Priority -2: Image file upscaling (runs first, creates entire workflow if image file is set)
-        WorkflowGenerator.AddStep(GenerateSeedVR2ImageFileWorkflow, -2);
-        // Priority -1: Video file upscaling (runs first, creates entire workflow if video file is set)
-        WorkflowGenerator.AddStep(GenerateSeedVR2VideoFileWorkflow, -1);
+        // Priority -20 and -19: Image and video file upscaling. Each creates the entire workflow and skips all further steps, so these
+        // must be below core's first step (-16, its own standalone SeedVR mode), which is followed by the base model loader (-15).
+        WorkflowGenerator.AddStep(GenerateSeedVR2ImageFileWorkflow, -20);
+        WorkflowGenerator.AddStep(GenerateSeedVR2VideoFileWorkflow, -19);
         // Priority 6: For images only - after VAEDecode (1) and Segmentation/FaceRefine (5), before SaveImage (10)
         // This ensures face refinement happens at original resolution, then SeedVR2 upscales the result
         WorkflowGenerator.AddStep(GenerateSeedVR2Workflow, 6);
-        // Priority 15: For video generation - after video generation and save at priority 11
-        // Uses ReplaceNodeConnection to update the existing save node to use upscaled frames
+        // Priority 15: For video generation - after Image To Video (11) and Extend Video (12), before the final save (100)
         WorkflowGenerator.AddStep(GenerateSeedVR2VideoGenerationWorkflow, 15);
 
         // Register event handlers for EXIF metadata preservation
@@ -596,7 +616,9 @@ public class SeedVR2UpscalerExtension : Extension
     {
         T2IEngine.PostGenerateEvent -= HandleSeedVR2PostGeneration;
         T2IEngine.PostBatchEvent -= HandleSeedVR2PostBatch;
+        T2IParamInput.LateSpecialParameterHandlers.Remove(PrepareFileUpscaleInput);
         PendingColorMatch.Clear();
+        PendingSourceExif.Clear();
     }
 
     /// <summary>Detects available GPU VRAM and returns the best model configuration.</summary>
@@ -640,33 +662,35 @@ public class SeedVR2UpscalerExtension : Extension
 	/// <summary>Selects model configuration based on VRAM amount. Shared logic for NVIDIA and AMD.</summary>
 	private static (string ModelKey, int BlockSwap, bool TiledVAE) SelectModelByVram(double vramGiB)
 	{
+		// Cards report slightly less than their advertised size (eg 23.99 GiB on a 24GB card), so compare the nearest whole GiB.
+		double nominalGiB = Math.Round(vramGiB);
 		// Select model based on VRAM thresholds
 		// Note: These are conservative estimates accounting for base model already loaded
-		if (vramGiB >= 24)
+		if (nominalGiB >= 24)
 		{
 			// 24GB+: Can run 7B Sharp FP16 without block swap
 			Logs.Info("SeedVR2 Auto: Selected 7B Sharp FP16 (max quality)");
 			return ("seedvr2-7b-sharp-fp16", 0, false);
 		}
-		else if (vramGiB >= 20)
+		else if (nominalGiB >= 20)
 		{
 			// 20-24GB: 7B FP8 with light block swap
 			Logs.Info("SeedVR2 Auto: Selected 7B FP8 with block swap 8");
 			return ("seedvr2-7b-fp8", 8, false);
 		}
-		else if (vramGiB >= 16)
+		else if (nominalGiB >= 16)
 		{
 			// 16-20GB: 7B Q4 or 3B FP16 with block swap
 			Logs.Info("SeedVR2 Auto: Selected 7B Q4 with block swap 16");
 			return ("seedvr2-7b-q4", 16, true);
 		}
-		else if (vramGiB >= 12)
+		else if (nominalGiB >= 12)
 		{
 			// 12-16GB: 3B FP8 with moderate block swap
 			Logs.Info("SeedVR2 Auto: Selected 3B FP8 with block swap 12");
 			return ("seedvr2-3b-fp8", 12, true);
 		}
-		else if (vramGiB >= 8)
+		else if (nominalGiB >= 8)
 		{
 			// 8-12GB: 3B Q4 with heavy block swap
 			Logs.Info("SeedVR2 Auto: Selected 3B Q4 with block swap 20");
@@ -715,25 +739,32 @@ public class SeedVR2UpscalerExtension : Extension
         return false;
     }
 
+    /// <summary>Gets the media data for the output of a SeedVR2 upscaler node. Everything the source tracks other than its size
+    /// (data type, FPS, attached audio, ...) is retained, as core needs it to choose and build the final save node.</summary>
+    /// <param name="source">The media that was given to the upscaler.</param>
+    /// <param name="upscalerNode">The ID of the upscaler node.</param>
+    /// <param name="resolution">The target resolution given to the upscaler (shortest edge).</param>
+    /// <param name="fallbackWidth">Width to presume for the source if it isn't tracked. Only the aspect ratio matters.</param>
+    /// <param name="fallbackHeight">Height to presume for the source if it isn't tracked. Only the aspect ratio matters.</param>
+    private static WGNodeData GetUpscaledMedia(WGNodeData source, string upscalerNode, int resolution, int fallbackWidth, int fallbackHeight)
+    {
+        (int width, int height) = source.Width.HasValue && source.Height.HasValue ? (source.Width.Value, source.Height.Value) : (fallbackWidth, fallbackHeight);
+        int shortestEdge = Math.Max(1, Math.Min(width, height));
+        WGNodeData result = source.WithPath([upscalerNode, 0]);
+        // SeedVR2VideoUpscaler rounds both sides down to an even number.
+        result.Width = (int)((long)width * resolution / shortestEdge) / 2 * 2;
+        result.Height = (int)((long)height * resolution / shortestEdge) / 2 * 2;
+        return result;
+    }
+
     /// <summary>Generates the SeedVR2 workflow nodes for image upscaling only.</summary>
     /// <remarks>
     /// Runs at priority 6: after VAEDecode (1) and Segmentation/FaceRefine (5), before SaveImage (10).
+    /// Only applies to still images, ie does nothing if the current media is video or audio.
     /// For video generation upscaling, see GenerateSeedVR2VideoGenerationWorkflow at priority 15.
     /// </remarks>
     public static void GenerateSeedVR2Workflow(WorkflowGenerator g)
     {
-        // Skip if video file mode is active (handled by GenerateSeedVR2VideoFileWorkflow)
-        if (g.UserInput.TryGet(SeedVR2VideoFile, out string videoFile) && !string.IsNullOrEmpty(videoFile))
-        {
-            return;
-        }
-
-        // Skip if image file mode is active (handled by GenerateSeedVR2ImageFileWorkflow)
-        if (g.UserInput.TryGet(SeedVR2ImageFile, out string imageFile) && !string.IsNullOrEmpty(imageFile))
-        {
-            return;
-        }
-
         // For multi-stage pipelines (T2I→I2V), check whether the user wants upscaling before or after video.
         // "before_video" means we upscale the image here at priority 6 before the I2V step at priority 11.
         // "after_video" (default) defers to GenerateSeedVR2VideoGenerationWorkflow at priority 15.
@@ -758,8 +789,9 @@ public class SeedVR2UpscalerExtension : Extension
             throw new SwarmUserErrorException("SeedVR2 upscaler selected, but SeedVR2 nodes are not installed in ComfyUI. Please install the ComfyUI-SeedVR2_VideoUpscaler custom node.");
         }
 
-        // Ensure we have an image to upscale
-        if (g.CurrentMedia is null)
+        // Ensure we have an image to upscale. Video frames (eg from a direct text-to-video model) are left for
+        // GenerateSeedVR2VideoGenerationWorkflow at priority 15, and audio has nothing to upscale.
+        if (g.CurrentMedia is null || g.CurrentMedia.DataType != WGNodeData.DT_IMAGE)
         {
             return;
         }
@@ -890,7 +922,7 @@ public class SeedVR2UpscalerExtension : Extension
                 ["image_pass"] = g.CurrentMedia.Path  // Pass through the image to maintain workflow connection
             });
             // Update CurrentMedia to use the passthrough from VRAM_Debug
-            g.CurrentMedia = new WGNodeData(new JArray() { vramCleanupNode, 1 }, g, WGNodeData.DT_IMAGE, g.CurrentCompat());  // output index 1 is image_pass
+            g.CurrentMedia = g.CurrentMedia.WithPath([vramCleanupNode, 1]);  // output index 1 is image_pass
         }
 
         string ditLoaderNode = g.CreateNode("SeedVR2LoadDiTModel", ditLoaderInputs);
@@ -967,7 +999,7 @@ public class SeedVR2UpscalerExtension : Extension
         }
 
         // Update final image output to point to upscaler output
-        g.CurrentMedia = new WGNodeData(new JArray() { upscalerNode, 0 }, g, WGNodeData.DT_IMAGE, g.CurrentCompat());
+        g.CurrentMedia = GetUpscaledMedia(g.CurrentMedia, upscalerNode, resolution, baseWidth, baseHeight);
 
         // Mark that the pre-video upscale ran so priority 15 can skip
         if (IsSeedVR2VideoGenerationRequest(g))
@@ -976,31 +1008,203 @@ public class SeedVR2UpscalerExtension : Extension
         }
     }
 
+    /// <summary>Loads a user-specified source media file into memory. Accepts only the forms the frontend sends: a <c>data:</c> URL,
+    /// or an <c>Output/...</c> or <c>View/{user}/...</c> web path. Paths resolve the same way as in <see cref="WebServer.ViewOutput"/>,
+    /// ie they are limited to output folders the user is allowed to view. User-facing errors do not contain server file paths.</summary>
+    /// <param name="input">The user input the source came from. Its session's user determines file access.</param>
+    /// <param name="source">The user-specified source.</param>
+    /// <param name="label">Prefix for error messages, eg "SeedVR2 Image File".</param>
+    /// <returns>The file, and its real path on disk (null for a data URL).</returns>
+    private static (MediaFile File, string Path) LoadSourceMedia(T2IParamInput input, string source, string label)
+    {
+        if (source.StartsWith("data:"))
+        {
+            try
+            {
+                ImageFile parsed = ImageFile.FromDataString(source);
+                return (parsed.Type.MetaType.CreateNew(parsed.RawData, parsed.Type), null);
+            }
+            catch (Exception ex)
+            {
+                throw new SwarmUserErrorException($"{label}: Could not parse data URL: {ex.Message}");
+            }
+        }
+        User user = input.SourceSession?.User;
+        string origSource = source;
+        source = Uri.UnescapeDataString(source).Replace('\\', '/');
+        bool isExact = source.StartsWith("View/");
+        if (user is null || (!isExact && !source.StartsWith("Output/")))
+        {
+            throw new SwarmUserErrorException($"{label}: The source must be a data URL, or an 'Output/...' or 'View/...' path from your image history.");
+        }
+        string path = source.After('/');
+        string root = WebServer.GetUserOutputRoot("");
+        if (Program.ServerSettings.Paths.AppendUserNameToOutputPath)
+        {
+            string forUser = user.UserID;
+            if (isExact)
+            {
+                (forUser, path) = path.BeforeAndAfter('/');
+                if (forUser != user.UserID && !user.HasPermission(Permissions.ViewOthersOutputs))
+                {
+                    throw new SwarmUserErrorException($"{label}: You do not have permission to use other users' outputs.");
+                }
+            }
+            root = WebServer.GetUserOutputRoot(forUser);
+        }
+        (path, string consoleError, string userError) = WebServer.CheckFilePath(root, path);
+        if (consoleError is not null)
+        {
+            Logs.Error(consoleError);
+            throw new SwarmUserErrorException($"{label}: {userError}");
+        }
+        path = UserImageHistoryHelper.GetRealPathFor(user, path, root: root);
+        MediaType type = MediaType.GetByExtension(path.AfterLast('.').ToLowerFast()) ?? throw new SwarmUserErrorException($"{label}: Unrecognized file type.");
+        try
+        {
+            // Outputs from the last few seconds might not be written to disk yet.
+            byte[] data = Session.StillSavingFiles.TryGetValue(System.IO.Path.GetFullPath(path), out Task<byte[]> pending) ? pending.Result : null;
+            MediaFile file = type.MetaType.CreateNew(data ?? System.IO.File.ReadAllBytes(path), type);
+            file.SourceFilePath = origSource;
+            return (file, path);
+        }
+        catch (Exception ex)
+        {
+            Logs.Debug($"{label}: Failed to read '{path}': {ex.ReadableString()}");
+            throw new SwarmUserErrorException(ex is FileNotFoundException or DirectoryNotFoundException ? $"{label}: File not found." : $"{label}: Could not read the file.");
+        }
+    }
+
+    /// <summary>Gets the pixel dimensions of a video by decoding its first frame with ffmpeg. The file's rotation flag is applied,
+    /// so this matches the frames ComfyUI loads.</summary>
+    /// <param name="video">The video to measure.</param>
+    /// <returns>The width and height, or null if ffmpeg is missing or cannot decode the video.</returns>
+    private static (int Width, int Height)? GetVideoResolution(MediaFile video)
+    {
+        if (string.IsNullOrWhiteSpace(Utilities.FfmegLocation.Value))
+        {
+            return null;
+        }
+        // TempDir is null if the TMPDIR environment variable was set at launch.
+        // No file extension: for data URLs it comes from the user, and ffmpeg detects the format from the content anyway.
+        string tempFile = System.IO.Path.Combine(Program.TempDir ?? System.IO.Path.GetTempPath(), $"swarm-seedvr2-probe-{Guid.NewGuid():N}");
+        try
+        {
+            System.IO.File.WriteAllBytes(tempFile, video.RawData);
+            string report;
+            UserImageHistoryHelper.FfmpegLock.Wait();
+            try
+            {
+                // The 'framecrc' format prints a "#dimensions 0: {width}x{height}" header line for the decoded frame.
+                report = Utilities.QuickRunProcess(Utilities.FfmegLocation.Value, ["-v", "error", "-i", tempFile, "-map", "0:v:0", "-frames:v", "1", "-f", "framecrc", "-"]).Result;
+            }
+            finally
+            {
+                UserImageHistoryHelper.FfmpegLock.Release();
+            }
+            Match match = Regex.Match(report, @"#dimensions 0: (\d+)x(\d+)");
+            if (match.Success)
+            {
+                return (int.Parse(match.Groups[1].Value), int.Parse(match.Groups[2].Value));
+            }
+            Logs.Debug($"SeedVR2 Video File: ffmpeg did not report video dimensions: {report}");
+        }
+        catch (Exception ex)
+        {
+            Logs.Debug($"SeedVR2 Video File: Could not read video dimensions: {ex.ReadableString()}");
+        }
+        finally
+        {
+            if (System.IO.File.Exists(tempFile))
+            {
+                System.IO.File.Delete(tempFile);
+            }
+        }
+        return null;
+    }
+
+    /// <summary>Prepares a request to upscale an existing file: loads the source, removes everything unrelated to the upscale from the input,
+    /// and sets up the output to inherit the source's metadata. Does nothing for any other type of request.</summary>
+    /// <remarks>
+    /// One of <see cref="T2IParamInput.LateSpecialParameterHandlers"/>, which run just before a backend is selected.
+    /// The source is stored in the input as a <see cref="MediaFile"/>, so it is only loaded once, and a remote SwarmUI backend (which cannot
+    /// read local files) gets sent its content: <see cref="T2IParamInput.ToJSON"/> writes media as data URLs.
+    /// </remarks>
+    /// <param name="input">The user input to modify.</param>
+    private static void PrepareFileUpscaleInput(T2IParamInput input)
+    {
+        T2IParamType param = input.ContainsRaw(SeedVR2ImageFile.Type) ? SeedVR2ImageFile.Type : SeedVR2VideoFile.Type;
+        // If it's not a string, this already ran for the input, eg because the first backend redirected the request to another one.
+        if (input.GetRaw(param) is not string source)
+        {
+            return;
+        }
+        string label = param.Name;
+        (MediaFile media, string path) = LoadSourceMedia(input, source, label);
+        bool isVideo = media.Type.MetaType == MediaMetaType.Video;
+        if (media.Type.MetaType == MediaMetaType.Animation)
+        {
+            // These types (gif, webp) can also hold a still image.
+            try
+            {
+                isVideo = ((ImageFile)media).ToMagickFrames.Count > 1;
+            }
+            catch (Exception ex)
+            {
+                throw new SwarmUserErrorException($"{label}: Could not read the image: {ex.Message}");
+            }
+        }
+        else if (!isVideo && media.Type.MetaType != MediaMetaType.Image)
+        {
+            throw new SwarmUserErrorException($"{label}: The source must be an image or a video, not '{media.Type.MimeType}'.");
+        }
+        // No base model is involved, so a leftover model, LoRA, etc. must not affect which backend is used, or make it load anything.
+        Dictionary<string, object> values = input.InternalSet.ValuesInput;
+        foreach (string key in values.Keys.ToArray())
+        {
+            if (!IsFileUpscaleParam(key, input) && key is not ("prompt" or "negativeprompt" or "seed"))
+            {
+                values.Remove(key);
+            }
+        }
+        if (!isVideo)
+        {
+            input.Remove(T2IParamTypes.VideoFormat);
+        }
+        input.RequiredFlags = [.. values.Keys.SelectMany(key => (T2IParamTypes.GetType(key, input).FeatureFlag ?? "").SplitFast(',')).Where(flag => flag != "")];
+        input.Remove(SeedVR2ImageFile);
+        input.Remove(SeedVR2VideoFile);
+        values[isVideo ? SeedVR2VideoFile.Type.ID : SeedVR2ImageFile.Type.ID] = media;
+        input.ExtraMeta.Remove("used_embeddings");
+        input.ExtraMeta.Remove("prompted_loras");
+        input.ExtraMeta.Remove(SourceMetadataKey, out object suppliedMetadata);
+        try
+        {
+            string sidecar = path is null ? null : $"{path.BeforeLast('.')}.swarm.json";
+            string metadata = System.IO.File.Exists(sidecar) ? System.IO.File.ReadAllText(sidecar) : media.GetMetadata();
+            InheritSourceMetadata(input, string.IsNullOrWhiteSpace(metadata) ? suppliedMetadata as string : metadata);
+        }
+        catch (Exception ex)
+        {
+            Logs.Debug($"{label}: Could not use the source's metadata: {ex.ReadableString()}");
+        }
+    }
+
     /// <summary>Generates SeedVR2 workflow for upscaling existing image files.</summary>
     /// <remarks>
-    /// Runs at priority -2 (before video). When SeedVR2ImageFile is set, creates a complete
+    /// Runs at priority -20, before all of core's steps. When SeedVR2ImageFile is set, creates a complete
     /// image upscaling workflow that loads, upscales, and saves the image.
     /// </remarks>
     public static void GenerateSeedVR2ImageFileWorkflow(WorkflowGenerator g)
     {
-        // Only activate if image file path is set
-        if (!g.UserInput.TryGet(SeedVR2ImageFile, out string imageFile) || string.IsNullOrEmpty(imageFile))
+        // Only activate if there is a source image (loaded by PrepareFileUpscaleInput)
+        if (g.UserInput.GetRaw(SeedVR2ImageFile.Type) is not ImageFile sourceImage)
         {
             return;
         }
 
-        // Check if this is a data URL (drag & dropped image) or a file path
-        bool isDataUrl = imageFile.StartsWith("data:");
-        ImageFile sourceImage = null;
-
-        if (isDataUrl)
-        {
-            Logs.Info($"SeedVR2 Image File Mode: Processing data URL image");
-        }
-        else
-        {
-            Logs.Info($"SeedVR2 Image File Mode: Processing image '{imageFile}'");
-        }
+        string sourceDesc = sourceImage.SourceFilePath is null ? "data URL image" : $"'{sourceImage.SourceFilePath}'";
+        Logs.Info($"SeedVR2 Image File Mode: Processing {sourceDesc}");
 
         // Verify feature is available
         if (!g.Features.Contains("seedvr2_upscaler"))
@@ -1017,92 +1221,18 @@ public class SeedVR2UpscalerExtension : Extension
 
         // Get image dimensions to calculate upscaled resolution
         int origWidth = 0, origHeight = 0;
-
-        if (isDataUrl)
+        try
         {
-            // Parse the data URL into an ImageFile
-            try
-            {
-                sourceImage = ImageFile.FromDataString(imageFile);
-                (origWidth, origHeight) = sourceImage.GetResolution();
-                Logs.Info($"SeedVR2 Image File: Data URL source dimensions {origWidth}x{origHeight}");
-
-                // Preserve original image metadata from data URL
-                ApplySourceImageMetadata(sourceImage, g.UserInput);
-            }
-            catch (Exception ex)
+            (origWidth, origHeight) = sourceImage.GetResolution();
+            Logs.Info($"SeedVR2 Image File: Source dimensions {origWidth}x{origHeight}");
+        }
+        catch (Exception ex)
+        {
+            if (sourceImage.SourceFilePath is null)
             {
                 throw new SwarmUserErrorException($"SeedVR2 Image File: Could not parse data URL: {ex.Message}");
             }
-        }
-        else
-        {
-            // Expand path (support ~ for home directory)
-            if (imageFile.StartsWith("~/"))
-            {
-                imageFile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) + imageFile[1..];
-            }
-
-            // Resolve Output/ or View/ paths to actual file system paths using user's output directory
-            User user = g.UserInput.SourceSession?.User;
-            if (user is not null)
-            {
-                string relativePath = null;
-                if (imageFile.StartsWith("Output/"))
-                {
-                    relativePath = imageFile["Output/".Length..];
-                }
-                else if (imageFile.StartsWith("View/"))
-                {
-                    // View/{user_id}/path format - strip View/{user_id}/ prefix
-                    string afterView = imageFile["View/".Length..];
-                    int slashIndex = afterView.IndexOf('/');
-                    if (slashIndex > 0)
-                    {
-                        relativePath = afterView[(slashIndex + 1)..];
-                    }
-                }
-
-                if (relativePath is not null)
-                {
-                    string root = Utilities.CombinePathWithAbsolute(Environment.CurrentDirectory, user.OutputDirectory);
-                    imageFile = UserImageHistoryHelper.GetRealPathFor(user, $"{root}/{relativePath}", root: root);
-                }
-            }
-
-            // Validate the file exists
-            if (!System.IO.File.Exists(imageFile))
-            {
-                throw new SwarmUserErrorException($"SeedVR2 Image File not found: {imageFile}");
-            }
-
-            // Read the file into memory so it can be embedded directly in the workflow (via base64),
-            // rather than handing ComfyUI a host filesystem path - LoadImage is sandboxed to its own
-            // input/ directory and rejects paths outside of it (also required for remote backends).
-            try
-            {
-                byte[] rawData = System.IO.File.ReadAllBytes(imageFile);
-                sourceImage = new Image(rawData, MediaType.GetByExtension(imageFile.AfterLast('.').ToLowerFast()));
-            }
-            catch (Exception ex)
-            {
-                throw new SwarmUserErrorException($"SeedVR2 Image File: Could not read image: {ex.Message}");
-            }
-
-            // Get image dimensions from the loaded data
-            try
-            {
-                (origWidth, origHeight) = sourceImage.GetResolution();
-                Logs.Info($"SeedVR2 Image File: Source dimensions {origWidth}x{origHeight}");
-            }
-            catch (Exception ex)
-            {
-                Logs.Warning($"SeedVR2 Image File: Could not read image dimensions: {ex.Message}");
-            }
-
-            // Preserve original image metadata - load source params and apply to input
-            // This ensures the output has the original generation params, not current UI values
-            ApplySourceImageMetadata(imageFile, g.UserInput);
+            Logs.Warning($"SeedVR2 Image File: Could not read image dimensions: {ex.Message}");
         }
 
         // Determine model variant and settings from SeedVR2Model parameter
@@ -1152,7 +1282,7 @@ public class SeedVR2UpscalerExtension : Extension
         string ditModel = ResolveModelFilename(modelKey);
 
         // Calculate target resolution based on upscale factor or direct resolution setting
-        double seedvrUpscaleBy = g.UserInput.Get(SeedVR2UpscaleBy, 1.5);
+        double seedvrUpscaleBy = g.UserInput.Get(SeedVR2UpscaleBy, 1.0);
         int resolution;
         // Check if user specified a direct resolution target
         bool directResolutionMode = g.UserInput.TryGet(SeedVR2Resolution, out int userResolution) && userResolution > 0;
@@ -1195,17 +1325,13 @@ public class SeedVR2UpscalerExtension : Extension
 
         // === Create workflow nodes ===
 
-        // 1. Load the image - both data URLs and file paths are embedded as base64 via SwarmUI's
-        //    LoadImage helper (SwarmLoadImageB64), so ComfyUI never sees a host filesystem path.
-        if (sourceImage is null)
-        {
-            throw new SwarmUserErrorException("SeedVR2 Image File: could not load source image.");
-        }
-        string loadImageNode = g.LoadImage(sourceImage, "${seedvr2_source_image}", false).Path[0].ToString();
+        // 1. Load the image - embedded as base64 via SwarmUI's LoadImage helper (SwarmLoadImageB64), as ComfyUI's
+        //    own LoadImage is sandboxed to its input/ directory, and a remote ComfyUI can't read host files at all.
+        WGNodeData loadedImage = g.LoadImage(sourceImage, "${seedvr2_source_image}", false, width: origWidth, height: origHeight);
 
         // 2. Add VRAM cleanup node to unload any existing models before SeedVR2
         // This frees up VRAM so SeedVR2 has enough room to load its models
-        JArray loadedImageOutput = new JArray() { loadImageNode, 0 };
+        JArray loadedImageOutput = loadedImage.Path;
         if (g.Features.Contains("kjnodes"))
         {
             string vramCleanupNode = g.CreateNode("VRAM_Debug", new JObject()
@@ -1309,49 +1435,48 @@ public class SeedVR2UpscalerExtension : Extension
             upscalerNode = g.CreateNode("SeedVR2VideoUpscaler", upscalerInputs);
         }
 
-        // 7. Set CurrentMedia
-        g.CurrentMedia = new WGNodeData(new JArray() { upscalerNode, 0 }, g, WGNodeData.DT_IMAGE, g.CurrentCompat());
+        // 7. Set CurrentMedia. LoadImage calls anything in an animation-capable format (eg webp) a video, but this is a still image.
+        g.CurrentMedia = GetUpscaledMedia(loadedImage, upscalerNode, resolution, origWidth, origHeight);
+        g.CurrentMedia.DataType = WGNodeData.DT_IMAGE;
 
-        // 8. Extract source EXIF before replacing data URL (for EXIF preservation)
+        // 8. Extract source EXIF (for EXIF preservation)
         // Store in static dictionary (not ExtraMeta) to avoid serialization into image metadata
-        long requestId = g.UserInput.UserRequestId;
-        if (sourceImage is not null)
+        PruneStalePending(PendingSourceExif, "EXIF");
+        PruneStalePending(PendingColorMatch, "ColorMatch");
+        string pendingKey = GetPendingKey(g.UserInput);
+        if (pendingKey is null)
         {
-            // Both branches above leave sourceImage loaded (file sources are read into memory for base64 embedding),
-            // so read EXIF from its already-decoded frame rather than re-reading the file.
-            string exifSourceDesc = isDataUrl ? "data URL" : $"file {imageFile}";
+            Logs.Debug("SeedVR2 EXIF: No user session available, skipping EXIF preservation.");
+        }
+        else
+        {
             try
             {
+                // Read from the already-decoded frame rather than re-reading the file.
                 IExifProfile sourceExif = sourceImage.ToMagick.GetExifProfile();
                 if (sourceExif is not null && sourceExif.Values.Count > 0)
                 {
-                    PendingSourceExif[requestId] = sourceExif.ToByteArray();
-                    Logs.Info($"SeedVR2 EXIF: Captured {sourceExif.Values.Count} tags from {exifSourceDesc} (request {requestId})");
+                    PendingSourceExif[pendingKey] = (sourceExif.ToByteArray(), Environment.TickCount64 + PendingEntryTimeoutMs);
+                    Logs.Info($"SeedVR2 EXIF: Captured {sourceExif.Values.Count} tags from {sourceDesc} (request {pendingKey})");
                 }
                 else
                 {
-                    Logs.Info($"SeedVR2 EXIF: No EXIF data found in source {exifSourceDesc}");
+                    Logs.Info($"SeedVR2 EXIF: No EXIF data found in source {sourceDesc}");
                 }
             }
             catch (Exception ex)
             {
-                Logs.Debug($"SeedVR2: Could not extract EXIF from {exifSourceDesc}: {ex.Message}");
+                Logs.Debug($"SeedVR2: Could not extract EXIF from {sourceDesc}: {ex.Message}");
             }
-        }
-        if (isDataUrl)
-        {
-            // Clear data URL from metadata (data URLs are huge and shouldn't be stored)
-            g.UserInput.Set(SeedVR2ImageFile, "[data URL image]");
         }
 
         // 8b. Stash the source image's global CIELAB statistics so the tiled upscaler's output can be
         // re-harmonized once, globally, in HandleSeedVR2PostGeneration. The tiled node's own per-tile
         // correction is disabled (see SeedVR2ImageUpscaler.CreateNode) because grading each tile against
         // only its own local crop makes neighboring tiles disagree and smear at the seam - see color-stitching.md.
-        if (usingImageUpscalerNode && colorCorrection != "none" && sourceImage is not null)
+        if (usingImageUpscalerNode && colorCorrection != "none")
         {
-            string colorKey = GetColorMatchKey(g.UserInput);
-            if (colorKey is null)
+            if (pendingKey is null)
             {
                 Logs.Debug("SeedVR2 ColorMatch: No user session available, skipping global color harmonization.");
             }
@@ -1359,10 +1484,9 @@ public class SeedVR2UpscalerExtension : Extension
             {
                 try
                 {
-                    PruneStalePendingColorMatch();
                     SeedVR2ColorMatch.LabStats stats = SeedVR2ColorMatch.ComputeLabStats(sourceImage.ToMagick);
-                    PendingColorMatch[colorKey] = (stats, Environment.TickCount64 + PendingColorMatchTimeoutMs);
-                    Logs.Info($"SeedVR2 ColorMatch: Captured source stats for {colorKey} (a={stats.AMean:0.##}±{stats.AStd:0.##}, b={stats.BMean:0.##}±{stats.BStd:0.##})");
+                    PendingColorMatch[pendingKey] = (stats, Environment.TickCount64 + PendingEntryTimeoutMs);
+                    Logs.Info($"SeedVR2 ColorMatch: Captured source stats for {pendingKey} (a={stats.AMean:0.##}±{stats.AStd:0.##}, b={stats.BMean:0.##}±{stats.BStd:0.##})");
                 }
                 catch (Exception ex)
                 {
@@ -1371,30 +1495,31 @@ public class SeedVR2UpscalerExtension : Extension
             }
         }
 
-        // 9. Create save node using proper SwarmUI method for metadata handling (fixes issue #12)
-        g.CurrentMedia.SaveOutput(g.CurrentVae, null);
+        // 9. Save here rather than leaving it to core's final save step, as all of core's steps are skipped ("9" is that save's reserved ID)
+        g.CurrentMedia.SaveOutput(g.CurrentVae, null, "9");
 
         // Mark workflow as complete - skip all other generation steps
         g.SkipFurtherSteps = true;
 
-        string sourceDesc = isDataUrl ? "data URL image" : $"'{imageFile}'";
         Logs.Info($"SeedVR2 Image File: Complete workflow created - loading {sourceDesc}, upscaling {seedvrUpscaleBy}x to resolution {resolution}");
     }
 
     /// <summary>Generates SeedVR2 workflow for upscaling existing video files.</summary>
     /// <remarks>
-    /// Runs at priority -1 (first). When SeedVR2VideoFile is set, creates a complete
-    /// video upscaling workflow that loads, upscales, and saves the video.
+    /// Runs at priority -19, before all of core's steps. When SeedVR2VideoFile is set, creates a complete
+    /// video upscaling workflow that loads, upscales, and saves the video. Also handles animated images, eg gif.
     /// </remarks>
     public static void GenerateSeedVR2VideoFileWorkflow(WorkflowGenerator g)
     {
-        // Only activate if video file path is set
-        if (!g.UserInput.TryGet(SeedVR2VideoFile, out string videoFile) || string.IsNullOrEmpty(videoFile))
+        // Only activate if there is a source video (loaded by PrepareFileUpscaleInput)
+        if (g.UserInput.GetRaw(SeedVR2VideoFile.Type) is not MediaFile sourceVideo)
         {
             return;
         }
+        ImageFile sourceAnimation = sourceVideo as ImageFile;
 
-        Logs.Info($"SeedVR2 Video File Mode: Processing video '{videoFile}'");
+        string sourceDesc = sourceVideo.SourceFilePath is null ? "data URL video" : $"'{sourceVideo.SourceFilePath}'";
+        Logs.Info($"SeedVR2 Video File Mode: Processing video {sourceDesc}");
 
         // Verify feature is available
         if (!g.Features.Contains("seedvr2_upscaler"))
@@ -1407,59 +1532,6 @@ public class SeedVR2UpscalerExtension : Extension
         if (!g.Features.Contains("comfy_loadimage_b64") || WorkflowGenerator.RestrictCustomNodes)
         {
             throw new SwarmUserErrorException("SeedVR2 Video File upscaling requires SwarmUI's ComfyUI backend nodes (comfy_loadimage_b64) and cannot run with restricted custom nodes.");
-        }
-
-        // Expand path (support ~ for home directory)
-        if (videoFile.StartsWith("~/"))
-        {
-            videoFile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) + videoFile[1..];
-        }
-
-        // Resolve Output/ or View/ paths to actual file system paths using user's output directory
-        User user = g.UserInput.SourceSession?.User;
-        if (user is not null)
-        {
-            string relativePath = null;
-            if (videoFile.StartsWith("Output/"))
-            {
-                relativePath = videoFile["Output/".Length..];
-            }
-            else if (videoFile.StartsWith("View/"))
-            {
-                // View/{user_id}/path format - strip View/{user_id}/ prefix
-                string afterView = videoFile["View/".Length..];
-                int slashIndex = afterView.IndexOf('/');
-                if (slashIndex > 0)
-                {
-                    relativePath = afterView[(slashIndex + 1)..];
-                }
-            }
-
-            if (relativePath is not null)
-            {
-                string root = Utilities.CombinePathWithAbsolute(Environment.CurrentDirectory, user.OutputDirectory);
-                videoFile = UserImageHistoryHelper.GetRealPathFor(user, $"{root}/{relativePath}", root: root);
-            }
-        }
-
-        // Validate the file exists
-        if (!System.IO.File.Exists(videoFile))
-        {
-            throw new SwarmUserErrorException($"SeedVR2 Video File not found: {videoFile}");
-        }
-
-        // Read the file into memory so it can be embedded directly in the workflow (via base64),
-        // rather than handing ComfyUI a host filesystem path - LoadVideo is sandboxed to its own
-        // input/ directory and rejects paths outside of it (also required for remote backends).
-        VideoFile sourceVideo;
-        try
-        {
-            byte[] rawVideoData = System.IO.File.ReadAllBytes(videoFile);
-            sourceVideo = new VideoFile(rawVideoData, MediaType.GetByExtension(videoFile.AfterLast('.').ToLowerFast()));
-        }
-        catch (Exception ex)
-        {
-            throw new SwarmUserErrorException($"SeedVR2 Video File: Could not read video: {ex.Message}");
         }
 
         // Get video parameters
@@ -1514,8 +1586,8 @@ public class SeedVR2UpscalerExtension : Extension
 
         string ditModel = ResolveModelFilename(modelKey);
 
-        // Get resolution settings - use SeedVR2UpscaleBy to calculate target
-        double seedvrUpscaleBy = g.UserInput.Get(SeedVR2UpscaleBy, 2.0);  // Default 2x for video
+        // Calculate target resolution based on upscale factor or direct resolution setting
+        double seedvrUpscaleBy = g.UserInput.Get(SeedVR2UpscaleBy, 1.0);
         // Check if user specified a direct resolution target
         int resolution;
         if (g.UserInput.TryGet(SeedVR2Resolution, out int userResolution) && userResolution > 0)
@@ -1524,9 +1596,13 @@ public class SeedVR2UpscalerExtension : Extension
         }
         else
         {
-            // Resolution will be calculated dynamically based on input video and upscale factor
-            // For now, use a sensible default that will be overridden by the actual video dimensions
-            resolution = (int)(540 * seedvrUpscaleBy);  // Assume 540p input, scale up
+            (int origWidth, int origHeight) = sourceAnimation?.GetResolution() ?? GetVideoResolution(sourceVideo)
+                ?? throw new SwarmUserErrorException("SeedVR2 Video File: Could not read the video's dimensions (this needs a working ffmpeg install). Set 'SeedVR2 Resolution' to choose the output size directly.");
+            Logs.Info($"SeedVR2 Video File: Source dimensions {origWidth}x{origHeight}");
+            int targetWidth = (int)Math.Round(origWidth * seedvrUpscaleBy);
+            int targetHeight = (int)Math.Round(origHeight * seedvrUpscaleBy);
+            // SeedVR2 uses the shortest edge as the resolution target
+            resolution = Math.Min(targetWidth, targetHeight);
         }
 
         // Get other parameters
@@ -1546,18 +1622,30 @@ public class SeedVR2UpscalerExtension : Extension
             blockSwap = maxBlocks;
         }
 
-        Logs.Info($"SeedVR2 Video File: model={ditModel}, blockSwap={blockSwap}, upscaleBy={seedvrUpscaleBy}, colorCorrection={colorCorrection}");
+        Logs.Info($"SeedVR2 Video File: model={ditModel}, blockSwap={blockSwap}, upscaleBy={seedvrUpscaleBy}, resolution={resolution}, colorCorrection={colorCorrection}");
 
         // === Create workflow nodes ===
 
-        // 1. Load the video - embedded as base64 via SwarmUI's LoadVideo helper (SwarmLoadVideoB64 +
-        //    GetVideoComponents internally), so ComfyUI never sees a host filesystem path.
-        WGNodeData videoData = g.LoadVideo(sourceVideo, "${seedvr2_source_video}", false);
+        // 1. Load the video - embedded as base64 via SwarmUI's helpers, as ComfyUI's own LoadVideo is sandboxed to its
+        //    input/ directory, and a remote ComfyUI can't read host files at all. The result tracks the source's fps and audio.
+        WGNodeData videoData;
+        if (sourceAnimation is not null)
+        {
+            videoData = g.LoadImage(sourceAnimation, "${seedvr2_source_video}", false);
+            // Same as core's standalone SeedVR step. If the frame delays are missing, the save node falls back to core's default fps.
+            MagickImageCollection frames = sourceAnimation.ToMagickFrames;
+            if (frames.All(f => f.AnimationDelay > 0 && f.AnimationTicksPerSecond > 0))
+            {
+                videoData.FPS = 1 / frames.Average(f => (double)f.AnimationDelay / f.AnimationTicksPerSecond);
+            }
+        }
+        else
+        {
+            videoData = g.LoadVideo((VideoFile)sourceVideo, "${seedvr2_source_video}", false);
+        }
         JArray loadedVideoFrames = videoData.Path;
-        JArray videoAudio = videoData.AttachedAudio?.Path;
-        JArray videoFps = (JArray)videoData.FPS;
 
-        // 3. Add VRAM cleanup node to unload any existing models before SeedVR2
+        // 2. Add VRAM cleanup node to unload any existing models before SeedVR2
         // This frees up VRAM so SeedVR2 has enough room to load its models
         if (g.Features.Contains("kjnodes"))
         {
@@ -1571,7 +1659,7 @@ public class SeedVR2UpscalerExtension : Extension
             loadedVideoFrames = new JArray() { vramCleanupNode, 1 };  // output index 1 is image_pass
         }
 
-        // 4. SeedVR2LoadDiTModel - load the upscaler model
+        // 3. SeedVR2LoadDiTModel - load the upscaler model
         JObject ditLoaderInputs = new JObject()
         {
             ["model"] = ditModel,
@@ -1640,75 +1728,27 @@ public class SeedVR2UpscalerExtension : Extension
         };
         string upscalerNode = g.CreateNode("SeedVR2VideoUpscaler", upscalerInputs);
 
-        // 7. CreateVideo - combine upscaled frames with original audio
-        string createVideoNode = g.CreateNode("CreateVideo", new JObject()
-        {
-            ["images"] = new JArray() { upscalerNode, 0 },
-            ["audio"] = videoAudio,
-            ["fps"] = videoFps
-        });
-
-        // 9. SaveVideo - save the upscaled result
-        // Convert SwarmUI video format to ComfyUI SaveVideo format
-        string swarmVideoFormat = g.UserInput.Get(T2IParamTypes.VideoFormat, "h264-mp4");
-        string container = "mp4";
-        string codec = "auto";
-        if (swarmVideoFormat.Contains("-"))
-        {
-            string[] parts = swarmVideoFormat.Split('-');
-            codec = parts[0];
-            container = parts[1];
-        }
-        else
-        {
-            container = swarmVideoFormat;
-        }
-        // ComfyUI SaveVideo only supports "mp4" or "auto" containers
-        if (container != "mp4" && container != "auto")
-        {
-            container = "mp4";
-        }
-        // ComfyUI SaveVideo only supports "h264" or "auto" codecs
-        if (codec != "h264" && codec != "auto")
-        {
-            codec = "auto";
-        }
-        g.CreateNode("SaveVideo", new JObject()
-        {
-            ["video"] = new JArray() { createVideoNode, 0 },
-            ["filename_prefix"] = "video/SeedVR2_upscaled",
-            ["format"] = container,
-            ["codec"] = codec
-        });
+        // 7. Save here rather than leaving it to core's final save step, as all of core's steps are skipped ("9" is that save's reserved ID).
+        //    SaveOutput applies the user's Video Format, and the fps and audio that are tracked in the media data.
+        g.CurrentMedia = videoData.WithPath([upscalerNode, 0]);
+        g.CurrentMedia.SaveOutput(g.CurrentVae, null, "9");
 
         // Mark workflow as complete - skip all other generation steps
-        g.CurrentMedia = new WGNodeData(new JArray() { upscalerNode, 0 }, g, WGNodeData.DT_IMAGE, g.CurrentCompat());
         g.SkipFurtherSteps = true;
 
-        Logs.Info($"SeedVR2 Video File: Complete workflow created - loading '{videoFile}', upscaling {seedvrUpscaleBy}x, saving as {codec}-{container}");
+        Logs.Info($"SeedVR2 Video File: Complete workflow created - loading {sourceDesc}, upscaling {seedvrUpscaleBy}x to resolution {resolution}");
     }
 
     /// <summary>Generates SeedVR2 workflow for upscaling video generation output.</summary>
     /// <remarks>
-    /// Runs at priority 15: after video generation and save (priority 11).
-    /// Uses ReplaceNodeConnection to update the existing save node to use upscaled frames.
+    /// Runs at priority 15: after Image To Video (11) and Extend Video (12).
+    /// Only replaces <see cref="WorkflowGenerator.CurrentMedia"/>, core then saves that as the final output at priority 100.
     /// </remarks>
     public static void GenerateSeedVR2VideoGenerationWorkflow(WorkflowGenerator g)
     {
-        // Skip if video file mode is active (handled by GenerateSeedVR2VideoFileWorkflow)
-        if (g.UserInput.TryGet(SeedVR2VideoFile, out string videoFile) && !string.IsNullOrEmpty(videoFile))
-        {
-            return;
-        }
-
-        // Skip if image file mode is active (handled by GenerateSeedVR2ImageFileWorkflow)
-        if (g.UserInput.TryGet(SeedVR2ImageFile, out string imageFile) && !string.IsNullOrEmpty(imageFile))
-        {
-            return;
-        }
-        
-        // Only activate for generation requests that produce video output.
-        if (!IsSeedVR2VideoGenerationRequest(g))
+        // Only activate for generation requests that produce video output. The media type check covers video
+        // without a video model, eg an animated init image, which GenerateSeedVR2Workflow at priority 6 skips.
+        if (!IsSeedVR2VideoGenerationRequest(g) && g.CurrentMedia?.DataType != WGNodeData.DT_VIDEO)
         {
             return;
         }
@@ -1740,9 +1780,6 @@ public class SeedVR2UpscalerExtension : Extension
             Logs.Warning("SeedVR2 Video: No CurrentMedia available to upscale");
             return;
         }
-
-        // Store the original video frames reference for ReplaceNodeConnection
-        JArray originalVideoFrames = g.CurrentMedia.Path;
 
         // Determine model variant and settings from selection
         string modelKey = modelChoice.Before("///");
@@ -1829,7 +1866,7 @@ public class SeedVR2UpscalerExtension : Extension
         Logs.Info($"SeedVR2 Video: Upscaling video frames to resolution {resolution} (model={ditModel}, batch_size={videoBatchSize}, temporal_overlap={temporalOverlap})");
 
         // Add VRAM cleanup node to unload main generation model before SeedVR2
-        JArray imageInputForUpscaler = originalVideoFrames;
+        JArray imageInputForUpscaler = g.CurrentMedia.Path;
         if (g.Features.Contains("kjnodes"))
         {
             string vramCleanupNode = g.CreateNode("VRAM_Debug", new JObject()
@@ -1837,7 +1874,7 @@ public class SeedVR2UpscalerExtension : Extension
                 ["empty_cache"] = true,
                 ["gc_collect"] = true,
                 ["unload_all_models"] = true,
-                ["image_pass"] = originalVideoFrames
+                ["image_pass"] = imageInputForUpscaler
             });
             imageInputForUpscaler = new JArray() { vramCleanupNode, 1 };
         }
@@ -1911,166 +1948,101 @@ public class SeedVR2UpscalerExtension : Extension
         };
 
         string upscalerNode = g.CreateNode("SeedVR2VideoUpscaler", upscalerInputs);
-        JArray upscalerOutput = new JArray() { upscalerNode, 0 };
 
-        // Find and update the SwarmSaveAnimationWS node that was created at priority 11
-        // We can't use ReplaceNodeConnection because it would also replace our own input, creating a cycle
-        string originalNodeId = originalVideoFrames[0].ToString();
-        int originalOutputIndex = originalVideoFrames[1].Value<int>();
-        bool foundSaveNode = false;
-
-        g.RunOnNodesOfClass("SwarmSaveAnimationWS", (nodeId, nodeData) =>
-        {
-            JArray imagesInput = nodeData["inputs"]?["images"] as JArray;
-            if (imagesInput != null &&
-                imagesInput[0].ToString() == originalNodeId &&
-                imagesInput[1].Value<int>() == originalOutputIndex)
-            {
-                // Update this save node to use the upscaled output
-                nodeData["inputs"]["images"] = upscalerOutput;
-                foundSaveNode = true;
-            }
-        });
-
-        // Also check for video boomerang nodes that might be in the chain
-        g.RunOnNodesOfClass("SwarmVideoBoomerang", (nodeId, nodeData) =>
-        {
-            JArray imagesInput = nodeData["inputs"]?["images"] as JArray;
-            if (imagesInput != null &&
-                imagesInput[0].ToString() == originalNodeId &&
-                imagesInput[1].Value<int>() == originalOutputIndex)
-            {
-                nodeData["inputs"]["images"] = upscalerOutput;
-                Logs.Info($"SeedVR2 Video: Updated boomerang node '{nodeId}' to use upscaled frames");
-            }
-        });
-
-        if (!foundSaveNode)
-        {
-            Logs.Warning("SeedVR2 Video: Could not find save node to update - upscaling may not be applied");
-        }
-
-        // Update CurrentMedia for any subsequent steps
-        g.CurrentMedia = new WGNodeData(upscalerOutput, g, WGNodeData.DT_IMAGE, g.CurrentCompat());
+        // Core saves CurrentMedia as the final output at priority 100
+        g.CurrentMedia = GetUpscaledMedia(g.CurrentMedia, upscalerNode, resolution, baseWidth, baseHeight);
 
         Logs.Info($"SeedVR2 Video: Video upscaling workflow complete");
     }
 
-    /// <summary>Set of SeedVR2 parameter IDs that should be preserved from the current request, not overwritten by source metadata.</summary>
-    /// <remarks>IDs are cleaned by T2IParamTypes.CleanTypeName which keeps only lowercase letters.</remarks>
-    private static readonly HashSet<string> SeedVR2ParamIds =
+    /// <summary>Key the frontend uses in 'extra_metadata' to supply the metadata of a source that isn't saved to file, as those have none embedded.</summary>
+    private const string SourceMetadataKey = "seedvr2_source_metadata";
+
+    /// <summary>IDs of parameters that <see cref="IsFileUpscaleParam"/> cannot recognize by their group or retain flag.</summary>
+    private static readonly HashSet<string> ExtraFileUpscaleParams =
     [
-        "seedvrpresetmodel", "seedvrupscaleby", "seedvrresolution", "seedvrblockswap",
-        "seedvrcolorcorrection", "seedvrstepmode", "seedvrtwostepmode", "seedvrsteppredownscale", "seedvrtiledvae",
-        "seedvrlatentnoise", "seedvrinputnoise", "seedvrlatentnoisescale", "seedvrinputnoisescale", "seedvrcontrolaftergenerate",
-        "seedvrcachemodel", "seedvrattentionmode", "seedvrtorchcompile",
-        "seedvrimagetilesize", "seedvrimagemaskblur", "seedvrimagetileoverlap", "seedvrtilepadding", "seedvrimagetileupscaleresolution",
-        "seedvrimageblendingmethod", "seedvrimagetilingstrategy", "seedvrimageantialiasingstrength",
-        "seedvrvaeoffloaddevice", "seedvrvideobatchsize", "seedvrtemporaloverlap", "seedvruniformbatchsize",
-        "seedvrvideofile", "seedvrimagefile"
+        "seedvrvideofile", "seedvrimagefile", "colordepth", "videoformat", "outputintermediateimages",
+        // Renamed or removed SeedVR2 parameters, present in the metadata of older outputs
+        "seedvrtwostepmode", "seedvrlatentnoisescale", "seedvrinputnoisescale", "seedvrcontrolaftergenerate", "seedvrtilepadding"
     ];
 
-    /// <summary>Set of parameter IDs to skip when applying source metadata - not used in file upscaling or could cause validation errors.</summary>
-    /// <remarks>IDs are cleaned by T2IParamTypes.CleanTypeName which keeps only lowercase letters.</remarks>
-    private static readonly HashSet<string> SkipSourceMetadataParams =
-    [
-        // Model params - may reference models that no longer exist (fixes issue #13)
-        "model", "refinermodel", "videomodel", "videoswapmodel", "loras", "loraweights", "loratencweights",
-        // Resolution params - determined by source image, not original generation
-        "width", "height", "aspectratio", "sidelength", "altresolutionheightmult", "rawresolution",
-        // Backend params - not relevant for file upscaling
-        "internalbackendtype", "exactbackendid"
-    ];
-
-    /// <summary>Applies source image metadata to the user input, preserving original generation params.</summary>
-    /// <remarks>
-    /// For file upscaling, the output should preserve the original image's generation metadata (prompt, model, etc.)
-    /// instead of using the current UI values. Only SeedVR2-specific params are kept from the current request.
-    /// </remarks>
-    /// <param name="imagePath">The path to the source image file.</param>
-    /// <param name="input">The user input to modify.</param>
-    private static void ApplySourceImageMetadata(string imagePath, T2IParamInput input)
+    /// <summary>Returns true if a parameter configures an upscale of an existing file or how its output is handled, ie the current request
+    /// decides its value. Any other parameter describes how the source was generated, so it's meaningless in the request.</summary>
+    /// <param name="name">The name or ID of the parameter.</param>
+    /// <param name="input">The user input, as context for dynamic parameter types.</param>
+    private static bool IsFileUpscaleParam(string name, T2IParamInput input)
     {
-        try
+        if (ExtraFileUpscaleParams.Contains(T2IParamTypes.CleanTypeName(name)))
         {
-            byte[] imageBytes = System.IO.File.ReadAllBytes(imagePath);
-            string extension = System.IO.Path.GetExtension(imagePath).TrimStart('.').ToLowerInvariant();
-            MediaType mediaType = MediaType.GetByExtension(extension) ?? MediaType.ImagePng;
-            ImageFile imageFile = new Image(imageBytes, mediaType);
-            ApplySourceImageMetadataCore(imageFile, input);
+            return true;
         }
-        catch (Exception ex)
+        if (!T2IParamTypes.TryGetType(name, out T2IParamType type, input))
         {
-            Logs.Debug($"SeedVR2: Could not load source image metadata from file: {ex.Message}");
+            return false;
         }
+        for (T2IParamGroup group = type.Group; group is not null; group = group.Parent)
+        {
+            if (group == SeedVR2Group)
+            {
+                return true;
+            }
+        }
+        // This flag covers core's output-control parameters (Image Format, Do Not Save, Webhooks, ...), but also the wildcard ones, which affect generation.
+        return type.AlwaysRetain && type.ID != T2IParamTypes.WildcardSeed.Type.ID && type.ID != T2IParamTypes.WildcardSeedBehavior.Type.ID;
     }
 
-    /// <summary>Applies source image metadata to the user input from an ImageFile object.</summary>
-    /// <param name="sourceImage">The source image.</param>
+    /// <summary>Makes the output of a file upscale inherit the generation metadata of its source: the output's metadata is the source's,
+    /// other than the parameters in <see cref="IsFileUpscaleParam"/>, which are from the current request.</summary>
+    /// <remarks>Same approach as <see cref="ComfyUIBackendExtension.PrepareSeedVRInput"/>. Source values are not applied to the input itself,
+    /// as that would make them affect the request, eg which backends are valid. The only exceptions are the seed, and the prompts for use in the output path.</remarks>
     /// <param name="input">The user input to modify.</param>
-    private static void ApplySourceImageMetadata(ImageFile sourceImage, T2IParamInput input)
+    /// <param name="sourceMetadata">The source's metadata JSON, or null if there is none.</param>
+    private static void InheritSourceMetadata(T2IParamInput input, string sourceMetadata)
     {
-        try
+        JObject source = sourceMetadata?.ParseToJson();
+        if (source?["sui_image_params"] is not JObject sourceParams)
         {
-            ApplySourceImageMetadataCore(sourceImage, input);
-        }
-        catch (Exception ex)
-        {
-            Logs.Debug($"SeedVR2: Could not load source image metadata from data URL: {ex.Message}");
-        }
-    }
-
-    /// <summary>Core implementation for applying source image metadata.</summary>
-    private static void ApplySourceImageMetadataCore(ImageFile sourceImage, T2IParamInput input)
-    {
-        JObject sourceParams = sourceImage.GetSUIMetadata();
-        if (sourceParams is null || sourceParams.Count == 0)
-        {
-            Logs.Info("SeedVR2 Metadata: No source metadata found in image, using current UI values");
+            Logs.Info("SeedVR2 Metadata: The source has no generation metadata.");
             return;
         }
-
-        int appliedCount = 0;
-        foreach (JProperty prop in sourceParams.Properties())
+        if (long.TryParse($"{sourceParams["seed"]}", out long seed))
         {
-            // Use the same normalization as T2IParamTypes.CleanTypeName (lowercase letters only)
-            string paramId = T2IParamTypes.CleanTypeName(prop.Name);
-
-            // Skip SeedVR2 params - we want to use current request values for those
-            if (SeedVR2ParamIds.Contains(paramId))
+            input.Set(T2IParamTypes.Seed, seed);
+        }
+        foreach (string id in new[] { T2IParamTypes.Prompt.Type.ID, T2IParamTypes.NegativePrompt.Type.ID })
+        {
+            // Break any '<tag:...>' syntax, so that it won't be processed again (the output path excludes those symbols anyway).
+            input.InternalSet.ValuesInput[id] = $"{sourceParams[id]}".Replace("<", "").Replace(">", "");
+            input.ExtraMeta.Remove($"original_{id}");
+        }
+        // The note is up to the request like other retained parameters, but don't lose the source's note if there is no new one.
+        string noteId = T2IParamTypes.PersonalNote.Type.ID;
+        JProperty[] inheritedParams = [.. sourceParams.Properties().Where(p => p.Name == noteId || !IsFileUpscaleParam(p.Name, input))];
+        JProperty[] inheritedExtra = [.. (source["sui_extra_data"] as JObject)?.Properties().Where(p => p.Name is not ("intermediate" or "unused_parameters")) ?? []];
+        // Assigned as a new list, because clones of an input share the list instance.
+        input.MetadataModifiers = [.. input.MetadataModifiers, metadata =>
+        {
+            JObject resultParams = new(inheritedParams);
+            foreach (JProperty prop in ((JObject)metadata["sui_image_params"]).Properties())
             {
-                continue;
-            }
-
-            // Skip params that are not used in file upscaling or could cause validation errors (issue #13)
-            if (SkipSourceMetadataParams.Contains(paramId))
-            {
-                continue;
-            }
-
-            // Skip if no param type exists for this ID
-            if (!T2IParamTypes.TryGetType(prop.Name, out T2IParamType paramType, input))
-            {
-                continue;
-            }
-
-            // Apply the original value to the input
-            try
-            {
-                string valueStr = prop.Value?.ToString();
-                if (!string.IsNullOrEmpty(valueStr))
+                if (!resultParams.ContainsKey(prop.Name) || prop.Name == noteId)
                 {
-                    input.Set(paramType, valueStr);
-                    appliedCount++;
+                    resultParams[prop.Name] = prop.Value;
                 }
             }
-            catch (Exception ex)
+            metadata["sui_image_params"] = resultParams;
+            JObject resultExtra = new(inheritedExtra);
+            foreach (JProperty prop in (metadata["sui_extra_data"] as JObject)?.Properties() ?? [])
             {
-                Logs.Debug($"SeedVR2 Metadata: Could not apply param '{prop.Name}': {ex.Message}");
+                resultExtra[prop.Name] = prop.Value;
             }
-        }
-
-        Logs.Info($"SeedVR2 Metadata: Applied {appliedCount} original params from source image");
+            metadata["sui_extra_data"] = resultExtra;
+            if (source["sui_models"] is JArray models)
+            {
+                metadata["sui_models"] = models;
+            }
+        }];
+        Logs.Info($"SeedVR2 Metadata: The output will inherit {inheritedParams.Length} generation parameters from the source.");
     }
 
     /// <summary>Handles PostGenerateEvent to apply a single global color-harmonization pass to tiled
@@ -2084,7 +2056,7 @@ public class SeedVR2UpscalerExtension : Extension
         {
             return;
         }
-        string colorKey = GetColorMatchKey(p.UserInput);
+        string colorKey = GetPendingKey(p.UserInput);
         // TryGetValue, not TryRemove: this fires once per image in a batch (all sharing one key); HandleSeedVR2PostBatch owns removal.
         if (colorKey is null || !PendingColorMatch.TryGetValue(colorKey, out (SeedVR2ColorMatch.LabStats Stats, long ExpiresAt) pending))
         {
@@ -2152,23 +2124,26 @@ public class SeedVR2UpscalerExtension : Extension
         // Clear the stashed color-match stats for this request. HandleSeedVR2PostGeneration fires once per
         // image and only reads them; this fires once per batch and owns removal. Runs unconditionally
         // (before the EXIF early-return below) so it also cleans up for sources with no EXIF, eg PNG.
-        string colorKey = GetColorMatchKey(p.UserInput);
-        if (colorKey is not null && PendingColorMatch.TryRemove(colorKey, out _))
-        {
-            Logs.Debug($"SeedVR2 ColorMatch: Cleared pending stats for {colorKey}");
-        }
-
-        // Check if we have stored source EXIF for this request
-        long requestId = p.UserInput.UserRequestId;
-        if (!PendingSourceExif.TryRemove(requestId, out byte[] exifBytes))
+        string pendingKey = GetPendingKey(p.UserInput);
+        if (pendingKey is null)
         {
             return;
         }
+        if (PendingColorMatch.TryRemove(pendingKey, out _))
+        {
+            Logs.Debug($"SeedVR2 ColorMatch: Cleared pending stats for {pendingKey}");
+        }
 
-        Logs.Info($"SeedVR2 EXIF: Processing request {requestId} with {exifBytes.Length} bytes of EXIF data");
+        // Check if we have stored source EXIF for this request
+        if (!PendingSourceExif.TryRemove(pendingKey, out (byte[] Exif, long ExpiresAt) pendingExif))
+        {
+            return;
+        }
+        byte[] exifBytes = pendingExif.Exif;
 
-        // Validate the stored profile once up front; each output file then parses its own copy, since the
-        // per-file continuations below may run concurrently.
+        Logs.Info($"SeedVR2 EXIF: Processing request {pendingKey} with {exifBytes.Length} bytes of EXIF data");
+
+        // Validate the stored profile once up front, before starting the background task that applies it.
         try
         {
             ExifProfile sourceExif = new(exifBytes);
@@ -2180,51 +2155,51 @@ public class SeedVR2UpscalerExtension : Extension
             return;
         }
 
-        // Get the user's output directory to find saved files
-        User user = p.UserInput.SourceSession?.User;
-        if (user is null)
-        {
-            Logs.Warning("SeedVR2 EXIF: No user session found");
-            return;
-        }
+        // The save path of an output isn't included in the event, so take the current save tasks and match them up by file data.
+        // Must be read here rather than in the task, as core removes entries a few seconds after they're saved.
+        KeyValuePair<string, Task<byte[]>>[] savingFiles = [.. Session.StillSavingFiles];
+        Utilities.RunCheckedTask(() => ApplySourceExifToBatch(p.Images, savingFiles, exifBytes), "SeedVR2 EXIF");
+    }
 
-        // Find files that are currently being saved by this session
-        // StillSavingFiles maps file paths to their save tasks
-        string userOutputDir = System.IO.Path.GetFullPath(Utilities.CombinePathWithAbsolute(Environment.CurrentDirectory, user.OutputDirectory));
-        Logs.Info($"SeedVR2 EXIF: Checking StillSavingFiles ({Session.StillSavingFiles.Count} entries) for files in {userOutputDir}");
-        List<string> filesToProcess = [];
-        foreach (var kvp in Session.StillSavingFiles)
+    /// <summary>Waits for a batch's outputs to save, then applies source EXIF metadata to those files, and no others.</summary>
+    /// <param name="images">The outputs of the batch.</param>
+    /// <param name="savingFiles">Entries of <see cref="Session.StillSavingFiles"/>, which may include files from unrelated generations.</param>
+    /// <param name="exifBytes">The serialized source EXIF profile to apply.</param>
+    private static async Task ApplySourceExifToBatch(T2IEngine.ImageOutput[] images, KeyValuePair<string, Task<byte[]>>[] savingFiles, byte[] exifBytes)
+    {
+        // Session.SaveImage tracks each file with the exact same array instance as the output's final file has,
+        // so comparing by reference identifies this batch's files.
+        HashSet<byte[]> batchData = new(ReferenceEqualityComparer.Instance);
+        foreach (T2IEngine.ImageOutput image in images)
         {
-            string filePath = kvp.Key;
-            Logs.Verbose($"SeedVR2 EXIF: Checking file {filePath}");
-            // Check if this file belongs to the current user's output directory
-            if (filePath.StartsWith(userOutputDir))
+            MediaFile file = image.ActualFileTask is null ? image.File : await image.ActualFileTask;
+            if (file?.RawData is not null)
             {
-                filesToProcess.Add(filePath);
+                batchData.Add(file.RawData);
             }
         }
-
-        Logs.Info($"SeedVR2 EXIF: Found {filesToProcess.Count} files to process");
-
-        if (filesToProcess.Count == 0)
+        int matched = 0;
+        foreach ((string filePath, Task<byte[]> saveTask) in savingFiles)
         {
-            Logs.Warning("SeedVR2 EXIF: No files found in StillSavingFiles for this user's output directory");
-            return;
-        }
-
-        // Apply EXIF to each file after it finishes saving
-        foreach (string filePath in filesToProcess)
-        {
-            if (Session.StillSavingFiles.TryGetValue(filePath, out Task<byte[]> saveTask))
+            byte[] savedData;
+            try
             {
-                saveTask.ContinueWith(_ =>
-                {
-                    // Small delay to ensure file is fully written
-                    Task.Delay(100).Wait();
-                    ApplySourceExifToFile(filePath, exifBytes);
-                });
+                savedData = await saveTask;
             }
+            catch (Exception)
+            {
+                continue; // Conversion failed, so there is no file. Core has already logged the error.
+            }
+            if (savedData is null || !batchData.Contains(savedData))
+            {
+                continue;
+            }
+            matched++;
+            // Small delay to ensure file is fully written
+            await Task.Delay(100);
+            ApplySourceExifToFile(filePath, exifBytes);
         }
+        Logs.Info($"SeedVR2 EXIF: Processed {matched} saved file(s) for {images.Length} output(s)");
     }
 
     /// <summary>Applies source EXIF metadata to a saved image file, preserving SwarmUI's UserComment.</summary>

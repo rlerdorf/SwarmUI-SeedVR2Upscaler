@@ -180,8 +180,9 @@ public static class SeedVR2ColorMatch
         return pixels.GetChannelIndex(channel) is { } index ? (int)index : -1;
     }
 
-    /// <summary>Computes whole-image CIELAB mean and standard deviation. Fully transparent pixels are excluded.
-    /// Math is done at 8-bit precision, matching the 8-bit images SeedVR2 produces.</summary>
+    /// <summary>Computes whole-image CIELAB mean and standard deviation. Alpha is ignored, ie fully transparent pixels count with
+    /// the RGB stored under them: ComfyUI's image loader drops alpha the same way, so SeedVR2 upscales those pixels too and
+    /// source and output statistics only compare if both include them. Math is done at 8-bit precision, matching the 8-bit images SeedVR2 produces.</summary>
     /// <param name="image">The image to measure. Not modified; cloned and converted only if it is not already sRGB.</param>
     public static LabStats ComputeLabStats(IMagickImage<ushort> image)
     {
@@ -194,11 +195,9 @@ public static class SeedVR2ColorMatch
         try
         {
             double sumL = 0, sumA = 0, sumB = 0, sumL2 = 0, sumA2 = 0, sumB2 = 0;
-            long count = 0;
             using IUnsafePixelCollection<ushort> pixels = srgb.GetPixelsUnsafe();
             int stride = (int)pixels.Channels;
             int ri = ChannelOffset(pixels, PixelChannel.Red), gi = ChannelOffset(pixels, PixelChannel.Green), bi = ChannelOffset(pixels, PixelChannel.Blue);
-            int ai = ChannelOffset(pixels, PixelChannel.Alpha);
             uint width = srgb.Width;
             int height = (int)srgb.Height;
             for (int y = 0; y < height; y++)
@@ -206,21 +205,12 @@ public static class SeedVR2ColorMatch
                 ReadOnlySpan<ushort> row = pixels.GetReadOnlyArea(0, y, width, 1);
                 for (int o = 0; o < row.Length; o += stride)
                 {
-                    if (ai >= 0 && row[o + ai] == 0)
-                    {
-                        continue;
-                    }
                     (double l, double a, double b) = RgbToLab(QuantumToByte(row[o + ri]), QuantumToByte(row[o + gi]), QuantumToByte(row[o + bi]));
                     sumL += l; sumA += a; sumB += b;
                     sumL2 += l * l; sumA2 += a * a; sumB2 += b * b;
-                    count++;
                 }
             }
-            if (count == 0)
-            {
-                return new(0, 0, 0, 0, 0, 0);
-            }
-            double n = count;
+            double n = (double)width * height;
             double meanL = sumL / n, meanA = sumA / n, meanB = sumB / n;
             static double std(double sumSq, double n, double mean) => Math.Sqrt(Math.Max(0.0, sumSq / n - mean * mean));
             return new(meanL, std(sumL2, n, meanL), meanA, std(sumA2, n, meanA), meanB, std(sumB2, n, meanB));

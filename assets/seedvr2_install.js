@@ -58,8 +58,8 @@ addInstallButton('seedvrupscaler', 'seedvr2_image_upscaler', 'seedvr2_image_upsc
             // Note: SwarmUI strips "2" from "SeedVR2" when creating element IDs
             let seedvr2Params = [
                 'seedvrpresetmodel', 'seedvrupscaleby', 'seedvrresolution', 'seedvrblockswap',
-                'seedvrcolorcorrection', 'seedvrtwostepmode', 'seedvrsteppredownscale', 'seedvrtiledvae',
-                'seedvrlatentnoisescale', 'seedvrinputnoisescale', 'seedvrcachemodel', 'seedvrattentionmode',
+                'seedvrcolorcorrection', 'seedvrstepmode', 'seedvrsteppredownscale', 'seedvrtiledvae',
+                'seedvrlatentnoise', 'seedvrinputnoise', 'seedvrcachemodel', 'seedvrattentionmode', 'seedvrtorchcompile',
                 'seedvrvaeoffloaddevice', 'seedvrvideobatchsize', 'seedvrtemporaloverlap', 'seedvruniformbatchsize',
                 'seedvrimagetilesize', 'seedvrimagemaskblur', 'seedvrimagetileoverlap',
                 'seedvrimagetileupscaleresolution', 'seedvrimagetilingstrategy', 'seedvrimageantialiasingstrength',
@@ -85,43 +85,48 @@ addInstallButton('seedvrupscaler', 'seedvr2_image_upscaler', 'seedvr2_image_upsc
                 input_overrides['seedvrpresetmodel'] = 'seedvr2-auto';
             }
 
-            // Preserve original image metadata (fixes issue #12)
-            // currentMetadataVal is a SwarmUI global holding the currently displayed image's metadata
-            let metadata = typeof currentMetadataVal !== 'undefined' ? currentMetadataVal : null;
-            if (metadata) {
-                try {
-                    let readable = typeof interpretMetadata === 'function' ? interpretMetadata(metadata) : metadata;
-                    if (readable) {
-                        let metadataParsed = JSON.parse(readable);
-                        if (metadataParsed.sui_image_params) {
-                            // Normalize param keys the same way as C#'s T2IParamTypes.CleanTypeName: lowercase letters only
-                            let normalizeKey = (key) => String(key).toLowerCase().replace(/[^a-z]/g, '');
-                            // Mirrors C#'s SkipSourceMetadataParams, plus JS-only entries:
-                            // - 'images': C# ignores it implicitly via workflow logic; JS must skip explicitly
-                            //   to prevent a batch-count from metadata overriding input_overrides['images']=1
-                            // - 'swarmversion': C# filters it via TryGetType (not a registered param);
-                            //   JS has no type-check fallback so must skip it explicitly
-                            let skipParams = new Set([
-                                'model', 'refinermodel', 'videomodel', 'videoswapmodel', 'loras', 'loraweights', 'loratencweights',  // Models may not exist
-                                'images', 'swarmversion',  // JS-only: see comment above
-                                'width', 'height', 'aspectratio', 'sidelength', 'altresolutionheightmult', 'rawresolution',  // Resolution comes from source image
-                                'internalbackendtype', 'exactbackendid'  // Backend params not relevant for file upscaling
-                            ]);
-                            for (let key in metadataParsed.sui_image_params) {
-                                let normalizedKey = normalizeKey(key);
-                                if (!normalizedKey.startsWith('seedvr') && !skipParams.has(normalizedKey)) {
-                                    input_overrides[key] = metadataParsed.sui_image_params[key];
-                                }
-                            }
-                        }
-                    }
-                } catch (e) {
-                    console.log('SeedVR2: Could not parse original metadata:', e);
-                }
+            // The server reads the metadata of the source file itself (fixes issue #12), but unsaved images don't have any embedded.
+            // currentMetadataVal belongs to the displayed media (currentImgSrc), but the button can be clicked on any history/batch card.
+            let extraMetadata = {};
+            if (isDataImage && src == currentImgSrc && currentMetadataVal) {
+                extraMetadata['seedvr2_source_metadata'] = interpretMetadata(currentMetadataVal);
             }
 
+            // Only send what is relevant to the upscale, similar to core's "Run SeedVR" button. Notably excludes the base model: without one,
+            // any backend can take the request, and doesn't load a model for it. The server also filters the input (IsFileUpscaleParam in the
+            // C# code), which covers the contents of presets. Those are retained because they may contain SeedVR2 settings.
+            let retained = new Set([...Object.keys(input_overrides), 'seed', 'colordepth', 'videoformat', 'presets']);
+            for (let param of gen_param_types) {
+                if (param.always_retain) {
+                    retained.add(param.id);
+                    continue;
+                }
+                for (let group = param.original_group || param.group; group; group = group.parent) {
+                    if (group.id == 'seedvrupscaler') {
+                        retained.add(param.id);
+                        break;
+                    }
+                }
+            }
+            let filterInput = (input) => {
+                for (let key of Object.keys(input)) {
+                    if (!retained.has(key)) {
+                        delete input[key];
+                    }
+                }
+                input['extra_metadata'] = extraMetadata;
+            };
+
             if (typeof mainGenHandler !== 'undefined' && mainGenHandler.doGenerate) {
-                mainGenHandler.doGenerate(input_overrides, {});
+                // Skip the check that a base model is selected. Without that check, doGenerate collects and sends the input before it returns.
+                let validateModel = mainGenHandler.validateModel;
+                mainGenHandler.validateModel = false;
+                try {
+                    mainGenHandler.doGenerate(input_overrides, {}, filterInput);
+                }
+                finally {
+                    mainGenHandler.validateModel = validateModel;
+                }
             }
         },
         'Upscale this image/video using SeedVR2 AI upscaler',
