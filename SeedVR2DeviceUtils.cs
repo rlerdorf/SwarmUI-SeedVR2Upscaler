@@ -42,15 +42,11 @@ public static class SeedVR2DeviceUtils
     }
 
     /// <summary>Finds the backend that will run the workflow that is currently being generated, or null if that is unclear.</summary>
-    /// <remarks>Core does not tell a workflow generator which backend it is for, but it does claim the backend before generating the workflow.
-    /// So this is only unclear if several backends have the SeedVR2 nodes, and more than one of those is in use right now.</remarks>
+    /// <remarks>Core does not tell a workflow generator which backend it is for, so this is only known if exactly one running backend has the
+    /// SeedVR2 nodes. Which backends are in use right now says nothing reliable: eg a workflow preview does not claim a backend at all.</remarks>
     private static ComfyUIAPIAbstractBackend FindCurrentBackend()
     {
         ComfyUIAPIAbstractBackend[] backends = GetSeedVR2Backends();
-        if (backends.Length > 1)
-        {
-            backends = [.. backends.Where(b => b.BackendData.Usages > 0)];
-        }
         return backends.Length == 1 ? backends[0] : null;
     }
 
@@ -94,8 +90,7 @@ public static class SeedVR2DeviceUtils
             // (eg ComfyUI's '--default-device 1' keeps 'cuda:0' visible). So read the VRAM of the device that the model will actually be on.
             string computeDevice = GetPrimaryComputeDevice();
             JToken device = devices.FirstOrDefault(d => $"{d["type"]}:{d["index"]}" == computeDevice || $"{d["name"]}".StartsWith($"{computeDevice} "));
-            // Fall back to the first entry only if it's clear that there is no other GPU it could be confused with.
-            device ??= devices.Count == 1 ? devices[0] : null;
+            // No fallback to the first entry if nothing matches: older ComfyUI versions only list their default device, which may be another GPU.
             // Other types are ignored as they don't have dedicated VRAM, eg "mps" reports system RAM.
             if (device is null || $"{device["type"]}" != "cuda")
             {
