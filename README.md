@@ -51,6 +51,7 @@ The upscaler uses your current SeedVR2 settings (model, upscale factor, etc.) fr
 - No base model needs to be selected. If one is selected, it is ignored and does not get loaded.
 - Videos keep their frame rate and audio, and are saved in the format selected by SwarmUI's **Video Format** parameter (H.264 MP4 if it is off). Animated images (GIF, WebP) are processed as videos, so they are also saved in that format.
 - The result's metadata contains the source's generation parameters (prompt, model, LoRAs, seed, ...) and the SeedVR2 settings that were used. Output options, eg **Image Format** and **Do Not Save**, come from your current settings rather than from the source.
+- If the output is a JPG, the source's EXIF tags (camera, exposure, date, ...) are copied into it, including any GPS position and serial numbers. Set **SeedVR2 Source EXIF** to leave out private tags, or to copy nothing.
 
 ### Upscaling Images During Generation
 
@@ -139,6 +140,7 @@ You can choose from presets (which auto-configure Block Swap and Tiled VAE) or s
 | **SeedVR2 Cache Model** | Keep models loaded between generations | Disabled |
 | **SeedVR2 Attention Mode** | DiT attention backend (sdpa, flash_attn_2/3, sageattn_2/3) | sdpa |
 | **SeedVR2 VAE Offload Device** | Offload device for DiT + VAE loaders (cpu, cuda:N) | Auto |
+| **SeedVR2 Source EXIF** | Which EXIF tags to copy when upscaling an existing image to JPG (all, all but private ones, none) | All |
 
 ### Video Parameters
 
