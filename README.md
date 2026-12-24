@@ -18,6 +18,7 @@ Integrates [SeedVR2](https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler) AI u
 1. **SwarmUI from November 6, 2026 or later**: SwarmUI switched its image library from ImageSharp to ImageMagick (Magick.NET) in [#1578](https://github.com/mcmonkeyprojects/SwarmUI/pull/1578), and this extension now builds against Magick.NET. If you are on an older SwarmUI, update it (or stay on an older release of this extension).
 2. **SeedVR2 ComfyUI Node**: [ComfyUI-SeedVR2_VideoUpscaler](https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler) - can be installed with one click from the SeedVR2 Upscaler parameter group in SwarmUI
 3. **KJNodes** (recommended): Install [ComfyUI-KJNodes](https://github.com/kijai/ComfyUI-KJNodes) for automatic VRAM cleanup before upscaling
+4. **ffmpeg** (for existing videos): Used to read the source video's dimensions when upscaling an existing video by a factor. SwarmUI finds it in your PATH or in its own ComfyUI install. Not needed if you set **SeedVR2 Resolution** instead
 
 ## Installation
 
@@ -33,14 +34,7 @@ cd SwarmUI/src/Extensions
 git clone https://github.com/rlerdorf/SwarmUI-SeedVR2Upscaler
 ```
 
-Then rebuild and restart SwarmUI:
-- **Linux/Mac**: Run `./launch-linux.sh` (it will detect the new extension and rebuild automatically)
-- **Windows**: Run `launch-windows.bat` (it will detect the new extension and rebuild automatically)
-
-Or manually rebuild:
-```bash
-dotnet build src/SwarmUI.csproj --configuration Release -o ./src/bin/live_release
-```
+Then restart SwarmUI. It builds new and updated extensions at startup.
 
 ## Usage
 
@@ -52,7 +46,11 @@ The simplest way to upscale:
 2. Click the **SeedVR2 Upscale** button in the image options (More menu or hamburger menu in the history)
 3. The upscaled result will be saved to your output folder
 
-The upscaler uses your current SeedVR2 settings (model, upscale factor, etc.) from the SeedVR2 Upscaler group.
+The upscaler uses your current SeedVR2 settings (model, upscale factor, etc.) from the SeedVR2 Upscaler group. With the default **SeedVR2 Upscale By** of 1.0 the output keeps the source's size (a detail enhancement pass), so raise it or set **SeedVR2 Resolution** to enlarge.
+
+- No base model needs to be selected. If one is selected, it is ignored and does not get loaded.
+- Videos keep their frame rate and audio, and are saved in the format selected by SwarmUI's **Video Format** parameter (H.264 MP4 if it is off). Animated images (GIF, WebP) are processed as videos, so they are also saved in that format.
+- The result's metadata contains the source's generation parameters (prompt, model, LoRAs, seed, ...) and the SeedVR2 settings that were used. Output options, eg **Image Format** and **Do Not Save**, come from your current settings rather than from the source.
 
 ### Upscaling Images During Generation
 
@@ -170,7 +168,7 @@ By downscaling the image first, SeedVR2 receives a cleaner input with less exist
 
 ## Auto VRAM Detection
 
-When using "Auto (VRAM-based)", the extension queries your GPU and selects:
+When using "Auto (VRAM-based)", the extension queries your GPU, rounds its VRAM to the nearest GB, and selects:
 
 | GPU VRAM | Model Selected | Block Swap | Tiled VAE |
 |----------|----------------|------------|-----------|
