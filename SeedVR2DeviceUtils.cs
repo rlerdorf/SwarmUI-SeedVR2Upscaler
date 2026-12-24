@@ -86,17 +86,27 @@ public static class SeedVR2DeviceUtils
         {
             using CancellationTokenSource cancel = Utilities.TimedCancel(TimeSpan.FromSeconds(5));
             JObject stats = backend.SendGet<JObject>("system_stats", cancel.Token).Result;
-            // The first device is the one ComfyUI runs on. Other types are ignored as they don't have dedicated VRAM, eg "mps" reports system RAM.
-            if (stats["devices"] is not JArray { Count: > 0 } devices || $"{devices[0]["type"]}" != "cuda")
+            if (stats["devices"] is not JArray { Count: > 0 } devices)
             {
                 return null;
             }
-            double vramGiB = devices[0].Value<long>("vram_total") / (1024.0 * 1024.0 * 1024.0);
+            // ComfyUI lists its own default device first, but the SeedVR2 loaders get GetPrimaryComputeDevice(), which may be another GPU
+            // (eg ComfyUI's '--default-device 1' keeps 'cuda:0' visible). So read the VRAM of the device that the model will actually be on.
+            string computeDevice = GetPrimaryComputeDevice();
+            JToken device = devices.FirstOrDefault(d => $"{d["type"]}:{d["index"]}" == computeDevice || $"{d["name"]}".StartsWith($"{computeDevice} "));
+            // Fall back to the first entry only if it's clear that there is no other GPU it could be confused with.
+            device ??= devices.Count == 1 ? devices[0] : null;
+            // Other types are ignored as they don't have dedicated VRAM, eg "mps" reports system RAM.
+            if (device is null || $"{device["type"]}" != "cuda")
+            {
+                return null;
+            }
+            double vramGiB = device.Value<long>("vram_total") / (1024.0 * 1024.0 * 1024.0);
             if (vramGiB <= 0)
             {
                 return null;
             }
-            Logs.Debug($"SeedVR2 Auto: Backend {backend.BackendData.ID} has GPU '{devices[0]["name"]}' with {vramGiB:F1} GiB VRAM");
+            Logs.Debug($"SeedVR2 Auto: Backend {backend.BackendData.ID} has GPU '{device["name"]}' with {vramGiB:F1} GiB VRAM");
             BackendVramCache.AddOrUpdate(cacheKey, vramGiB);
             return vramGiB;
         }
