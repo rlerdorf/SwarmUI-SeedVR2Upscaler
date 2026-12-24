@@ -20,9 +20,7 @@ addInstallButton('seedvrupscaler', 'seedvr2_image_upscaler', 'seedvr2_image_upsc
             if (typeof currentBackendFeatureSet === 'undefined' || !currentBackendFeatureSet.includes('seedvr2_upscaler')) {
                 let message = 'SeedVR2 Upscaler is not available on the current backend. Please install or enable the SeedVR2 Upscaler node first.';
                 console.warn('SeedVR2: ' + message);
-                if (typeof showToast === 'function') {
-                    showToast(message);
-                }
+                showError(message);
                 return;
             }
 
@@ -36,6 +34,7 @@ addInstallButton('seedvrupscaler', 'seedvr2_image_upscaler', 'seedvr2_image_upsc
 
             // Data URL videos are not supported
             if (isDataVideo) {
+                showError('SeedVR2 Upscale needs a saved video. This video was not saved, so it cannot be upscaled.');
                 return;
             }
 

@@ -4,7 +4,10 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Threading;
 using FreneticUtilities.FreneticExtensions;
+using Newtonsoft.Json.Linq;
 using SwarmUI.Accounts;
 using SwarmUI.Backends;
 using SwarmUI.Builtin_ComfyUIBackend;
@@ -20,23 +23,88 @@ public static class SeedVR2DeviceUtils
     /// <summary>Builds a list of possible offload devices.</summary>
     public static List<string> GetSeedVR2OffloadDeviceValues(Session session)
     {
-        // Mirror SeedVR2 python behavior
-        List<string> local = BuildLocalSeedVR2DeviceList().Select(v => $"{v}///{v}").ToList();
-        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
-        List<string> merged = [];
-        foreach (string v in local)
+        return [.. GetAllOffloadDevices().Select(v => $"{v}///{v}")];
+    }
+
+    /// <summary>Gets every offload device that is valid on any running backend, or that is detected locally.</summary>
+    private static List<string> GetAllOffloadDevices()
+    {
+        return [.. BuildLocalSeedVR2DeviceList().Concat(GetSeedVR2Backends().SelectMany(b => GetNodeDevices(b, "offload_device"))).Distinct(StringComparer.OrdinalIgnoreCase)];
+    }
+
+    /// <summary>GPU VRAM of backends in GiB, as a boxed double. Keyed by <see cref="ComfyUIAPIAbstractBackend.RawObjectInfo"/>, as a backend gets a new instance of that whenever it (re)starts.</summary>
+    private static readonly ConditionalWeakTable<JObject, object> BackendVramCache = new();
+
+    /// <summary>Gets the running ComfyUI backends that have the SeedVR2 nodes.</summary>
+    private static ComfyUIAPIAbstractBackend[] GetSeedVR2Backends()
+    {
+        return [.. ComfyUIBackendExtension.RunningComfyBackends.Where(b => b.RawObjectInfo?.ContainsKey("SeedVR2LoadDiTModel") ?? false)];
+    }
+
+    /// <summary>Finds the backend that will run the workflow that is currently being generated, or null if that is unclear.</summary>
+    /// <remarks>Core does not tell a workflow generator which backend it is for, but it does claim the backend before generating the workflow.
+    /// So this is only unclear if several backends have the SeedVR2 nodes, and more than one of those is in use right now.</remarks>
+    private static ComfyUIAPIAbstractBackend FindCurrentBackend()
+    {
+        ComfyUIAPIAbstractBackend[] backends = GetSeedVR2Backends();
+        if (backends.Length > 1)
         {
-            string raw = v.Before("///").Trim();
-            if (string.IsNullOrWhiteSpace(raw))
-            {
-                continue;
-            }
-            if (seen.Add(raw))
-            {
-                merged.Add(v);
-            }
+            backends = [.. backends.Where(b => b.BackendData.Usages > 0)];
         }
-        return merged;
+        return backends.Length == 1 ? backends[0] : null;
+    }
+
+    /// <summary>Gets the options that a device input of the SeedVR2 model loader node has on a backend, or an empty list if they can't be read.</summary>
+    /// <param name="backend">The backend, must have the SeedVR2 nodes.</param>
+    /// <param name="input">The ID of the node input, "device" or "offload_device".</param>
+    private static List<string> GetNodeDevices(ComfyUIAPIAbstractBackend backend, string input)
+    {
+        JToken inputs = backend.RawObjectInfo?["SeedVR2LoadDiTModel"]?["input"];
+        // Either '["COMBO", { "options": ["a", "b"] }]', or the older '[["a", "b"], { ... }]'
+        if ((inputs?["required"]?[input] ?? inputs?["optional"]?[input]) is not JArray spec || spec.Count == 0)
+        {
+            return [];
+        }
+        JArray options = spec[0] as JArray ?? (spec.Count > 1 ? (spec[1] as JObject)?["options"] as JArray : null);
+        return options is null ? [] : [.. options.Select(o => $"{o}")];
+    }
+
+    /// <summary>Asks the backend that will run the current workflow for the total VRAM of its GPU, in GiB.
+    /// Returns null if it's unclear which backend that is, if it does not reply, or if it has no CUDA/ROCm GPU.</summary>
+    public static double? GetBackendVramGiB()
+    {
+        ComfyUIAPIAbstractBackend backend = FindCurrentBackend();
+        if (backend?.RawObjectInfo is not JObject cacheKey)
+        {
+            return null;
+        }
+        if (BackendVramCache.TryGetValue(cacheKey, out object cached))
+        {
+            return (double)cached;
+        }
+        try
+        {
+            using CancellationTokenSource cancel = Utilities.TimedCancel(TimeSpan.FromSeconds(5));
+            JObject stats = backend.SendGet<JObject>("system_stats", cancel.Token).Result;
+            // The first device is the one ComfyUI runs on. Other types are ignored as they don't have dedicated VRAM, eg "mps" reports system RAM.
+            if (stats["devices"] is not JArray { Count: > 0 } devices || $"{devices[0]["type"]}" != "cuda")
+            {
+                return null;
+            }
+            double vramGiB = devices[0].Value<long>("vram_total") / (1024.0 * 1024.0 * 1024.0);
+            if (vramGiB <= 0)
+            {
+                return null;
+            }
+            Logs.Debug($"SeedVR2 Auto: Backend {backend.BackendData.ID} has GPU '{devices[0]["name"]}' with {vramGiB:F1} GiB VRAM");
+            BackendVramCache.AddOrUpdate(cacheKey, vramGiB);
+            return vramGiB;
+        }
+        catch (Exception ex)
+        {
+            Logs.Debug($"SeedVR2 Auto: Could not read the VRAM of backend {backend.BackendData.ID}: {ex.ReadableString()}");
+            return null;
+        }
     }
 
     /// <summary>
@@ -596,12 +664,20 @@ public static class SeedVR2DeviceUtils
     /// Resolves an offload device string to send to SeedVR2 ComfyUI nodes.
     /// The param is toggleable: if the user did not enable it, a reasonable device is selected automatically.
     /// </summary>
-    public static string ResolveSeedVR2OffloadDevice(WorkflowGenerator g, T2IRegisteredParam<string> offloadParam, bool requireNotNone, string requireNotNoneReason)
+    /// <param name="g">The relevant workflow generator.</param>
+    /// <param name="offloadParam">The parameter with the user's choice of device.</param>
+    /// <param name="requireNotNone">If true, the device can't be "none".</param>
+    /// <param name="requireNotNoneReason">What <paramref name="requireNotNone"/> is needed for, for the error message.</param>
+    /// <param name="forBlockSwap">If true, the device can't be the one the model runs on, as the nodes reject that when Block Swap is used.</param>
+    public static string ResolveSeedVR2OffloadDevice(WorkflowGenerator g, T2IRegisteredParam<string> offloadParam, bool requireNotNone, string requireNotNoneReason, bool forBlockSwap = false)
     {
-        // Local device options are derived from SwarmUI-side detection and should match SeedVR2 python's get_device_list()
-        // as closely as possible (without importing torch)
-        List<string> localList = BuildLocalSeedVR2DeviceList();
-        HashSet<string> localAllowed = new(localList, StringComparer.OrdinalIgnoreCase);
+        // The backend's own list is exact. If it's not available, accept anything that may be valid.
+        List<string> allowedList = FindCurrentBackend() is ComfyUIAPIAbstractBackend backend ? GetNodeDevices(backend, "offload_device") : [];
+        if (allowedList.Count == 0)
+        {
+            allowedList = GetAllOffloadDevices();
+        }
+        HashSet<string> allowed = new(allowedList, StringComparer.OrdinalIgnoreCase);
 
         string resolved;
         if (g.UserInput.TryGet(offloadParam, out string chosen))
@@ -614,13 +690,13 @@ public static class SeedVR2DeviceUtils
             // If a non-"none" value is required, prefer cpu when available, otherwise first non-none.
             if (requireNotNone)
             {
-                if (localAllowed.Contains("cpu"))
+                if (allowed.Contains("cpu"))
                 {
                     resolved = "cpu";
                 }
                 else
                 {
-                    resolved = localList.FirstOrDefault(v => !v.Equals("none", StringComparison.OrdinalIgnoreCase)) ?? "none";
+                    resolved = allowedList.FirstOrDefault(v => !v.Equals("none", StringComparison.OrdinalIgnoreCase)) ?? "none";
                 }
             }
             else
@@ -629,15 +705,22 @@ public static class SeedVR2DeviceUtils
             }
         }
 
-        if (localAllowed.Count > 0 && !localAllowed.Contains(resolved))
+        if (!allowed.Contains(resolved))
         {
-            string valid = localAllowed.OrderBy(v => v, StringComparer.OrdinalIgnoreCase).JoinString(", ");
-            throw new SwarmUserErrorException($"SeedVR2: Invalid VAE offload device '{resolved}'. Valid values (locally detected) are: {valid}.");
+            string valid = allowed.OrderBy(v => v, StringComparer.OrdinalIgnoreCase).JoinString(", ");
+            throw new SwarmUserErrorException($"SeedVR2: Invalid VAE offload device '{resolved}'. Valid values are: {valid}.");
         }
 
         if (requireNotNone && resolved.Equals("none", StringComparison.OrdinalIgnoreCase))
         {
-            throw new SwarmUserErrorException($"SeedVR2: {requireNotNoneReason} requires 'SeedVR2 VAE Offload Device' to be set (for example 'cpu' or 'cuda:0').");
+            throw new SwarmUserErrorException($"SeedVR2: {requireNotNoneReason} requires 'SeedVR2 VAE Offload Device' to be set (for example 'cpu').");
+        }
+
+        // On Apple devices ("mps") the nodes just ignore Block Swap. Caching alone works with any device, the model then stays in VRAM.
+        if (forBlockSwap && !resolved.Equals("mps", StringComparison.OrdinalIgnoreCase) && resolved.Equals(GetPrimaryComputeDevice(), StringComparison.OrdinalIgnoreCase))
+        {
+            throw new SwarmUserErrorException($"SeedVR2: Block Swap moves parts of the model away from '{resolved}', the device it runs on, so 'SeedVR2 VAE Offload Device' can't be '{resolved}' too. "
+                + "Choose another device (for example 'cpu'), or enable 'SeedVR2 Block Swap' and set it to 0 (presets and Auto may use Block Swap by default).");
         }
 
         return resolved;
@@ -652,12 +735,15 @@ public static class SeedVR2DeviceUtils
 
     /// <summary>
     /// Returns the primary compute device for SeedVR2 model loading.
-    /// Prefers CUDA GPUs (NVIDIA or AMD ROCm, both exposed as cuda:X), then MPS on macOS, then falls back to CPU.
+    /// Prefers CUDA GPUs (NVIDIA or AMD ROCm, both exposed as cuda:X), then MPS on macOS.
     /// </summary>
     public static string GetPrimaryComputeDevice()
     {
-        List<string> devices = BuildLocalSeedVR2DeviceList();
-        // Prefer cuda:X (first available GPU), then mps, then cpu
+        List<string> devices = FindCurrentBackend() is ComfyUIAPIAbstractBackend backend ? GetNodeDevices(backend, "device") : [];
+        if (devices.Count == 0)
+        {
+            devices = BuildLocalSeedVR2DeviceList();
+        }
         string cuda = devices.FirstOrDefault(d => d.StartsWith("cuda:", StringComparison.OrdinalIgnoreCase));
         if (cuda is not null)
         {
@@ -667,7 +753,8 @@ public static class SeedVR2DeviceUtils
         {
             return "mps";
         }
-        return "cpu";
+        // The nodes can't run on "cpu", and don't even load if the backend has no GPU. So there is one, it's just not detectable from here.
+        return "cuda:0";
     }
 }
 
