@@ -21,7 +21,12 @@ public static class SeedVR2SourceExif
         // How the pixels are stored
         ExifTag.BitsPerSample, ExifTag.SamplesPerPixel, ExifTag.Compression, ExifTag.PhotometricInterpretation, ExifTag.PlanarConfiguration,
         ExifTag.YCbCrSubsampling, ExifTag.YCbCrPositioning, ExifTag.RowsPerStrip, ExifTag.StripOffsets, ExifTag.StripByteCounts,
-        ExifTag.TileWidth, ExifTag.TileLength, ExifTag.TileOffsets, ExifTag.TileByteCounts,
+        ExifTag.TileWidth, ExifTag.TileLength, ExifTag.TileOffsets, ExifTag.TileByteCounts, ExifTag.FreeOffsets, ExifTag.FreeByteCounts,
+        ExifTag.JPEGProc, ExifTag.JPEGRestartInterval, ExifTag.JPEGLosslessPredictors, ExifTag.JPEGPointTransforms,
+        ExifTag.JPEGQTables, ExifTag.JPEGDCTables, ExifTag.JPEGACTables,
+        // What color space the pixels are in. The output doesn't get the source's color profile, and color correction converts it to sRGB.
+        ExifTag.ColorSpace, ExifTag.WhitePoint, ExifTag.PrimaryChromaticities, ExifTag.TransferFunction,
+        ExifTag.YCbCrCoefficients, ExifTag.ReferenceBlackWhite,
         // The output has its own values for these, or intentionally none, see Merge
         ExifTag.UserComment, ExifTag.XResolution, ExifTag.YResolution, ExifTag.ResolutionUnit
     ];
@@ -84,6 +89,12 @@ public static class SeedVR2SourceExif
         byte[] outputExif = null;
         for (int pos = 2; outputExif is null;)
         {
+            // A marker may have any number of 0xFF fill bytes before it. Those count as part of its segment here.
+            int segmentStart = pos;
+            while (pos + 1 < jpeg.Length && jpeg[pos] == 0xFF && jpeg[pos + 1] == 0xFF)
+            {
+                pos++;
+            }
             if (pos + 4 > jpeg.Length || jpeg[pos] != 0xFF)
             {
                 throw new InvalidDataException("The JPEG has an invalid header.");
@@ -98,13 +109,13 @@ public static class SeedVR2SourceExif
             {
                 throw new InvalidDataException("The JPEG has an invalid header.");
             }
-            if (marker == 0xE0 && pos == exifStart)
+            if (marker == 0xE0 && segmentStart == exifStart)
             {
                 exifStart = exifEnd = end;
             }
             else if (marker == 0xE1 && jpeg.AsSpan(pos + 4, end - pos - 4).StartsWith("Exif\0\0"u8))
             {
-                (exifStart, exifEnd) = (pos, end);
+                (exifStart, exifEnd) = (segmentStart, end);
                 outputExif = jpeg[(pos + 4)..end];
             }
             pos = end;
