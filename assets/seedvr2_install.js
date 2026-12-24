@@ -86,10 +86,24 @@ addInstallButton('seedvrupscaler', 'seedvr2_image_upscaler', 'seedvr2_image_upsc
             }
 
             // The server reads the metadata of the source file itself (fixes issue #12), but unsaved images don't have any embedded.
-            // currentMetadataVal belongs to the displayed media (currentImgSrc), but the button can be clicked on any history/batch card.
+            // currentMetadataVal belongs to the displayed media (currentImgSrc), but the button can be clicked on any batch card,
+            // each of which stores its own metadata.
             let extraMetadata = {};
-            if (isDataImage && src == currentImgSrc && currentMetadataVal) {
-                extraMetadata['seedvr2_source_metadata'] = interpretMetadata(currentMetadataVal);
+            if (isDataImage) {
+                let sourceMetadata = src == currentImgSrc ? currentMetadataVal : null;
+                if (!sourceMetadata) {
+                    let batchArea = document.getElementById('current_image_batch');
+                    let cards = batchArea ? batchArea.getElementsByClassName('image-block') : [];
+                    for (let i = 0; i < cards.length; i++) {
+                        if (cards[i].dataset.src == src) {
+                            sourceMetadata = cards[i].dataset.metadata;
+                            break;
+                        }
+                    }
+                }
+                if (sourceMetadata) {
+                    extraMetadata['seedvr2_source_metadata'] = interpretMetadata(sourceMetadata);
+                }
             }
 
             // Only send what is relevant to the upscale, similar to core's "Run SeedVR" button. Notably excludes the base model: without one,
