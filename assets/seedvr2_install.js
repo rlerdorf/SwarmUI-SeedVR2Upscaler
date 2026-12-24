@@ -43,9 +43,19 @@ addInstallButton('seedvrupscaler', 'seedvr2_image_upscaler', 'seedvr2_image_upsc
             if (isDataImage) {
                 input_overrides['seedvr2imagefile'] = src;
             } else {
-                let fullsrc = typeof getImageFullSrc === 'function' ? getImageFullSrc(src) : src;
-                let prefix = typeof getImageOutPrefix === 'function' ? getImageOutPrefix() : 'Output';
-                let filePath = prefix + '/' + fullsrc;
+                // Keep a path that already names its output root, as it may be in another user's folder (eg an admin browsing their outputs).
+                // getImageFullSrc would strip the user, and the path would then point into the current user's folder instead.
+                let filePath = src;
+                if (filePath.startsWith('http://') || filePath.startsWith('https://')) {
+                    filePath = filePath.substring(filePath.indexOf('/', filePath.indexOf('/') + 2));
+                }
+                if (filePath.startsWith('/')) {
+                    filePath = filePath.substring(1);
+                }
+                filePath = filePath.split('?')[0];
+                if (!filePath.startsWith('View/') && !filePath.startsWith('Output/')) {
+                    filePath = getImageOutPrefix() + '/' + getImageFullSrc(src);
+                }
                 if (isVideo) {
                     input_overrides['seedvr2videofile'] = filePath;
                 } else {
@@ -78,6 +88,12 @@ addInstallButton('seedvrupscaler', 'seedvr2_image_upscaler', 'seedvr2_image_upsc
                         input_overrides[paramId] = val;
                     }
                 }
+            }
+
+            // The subgroup's own marker param is only collected if the main group is enabled too, but this button works without that.
+            let tiledToggle = document.getElementById('input_group_content_seedvrimageupscalernode_toggle');
+            if (tiledToggle && tiledToggle.checked && currentBackendFeatureSet.includes('seedvr2_image_upscaler')) {
+                input_overrides['seedvruseimageupscalernode'] = true;
             }
 
             if (!input_overrides['seedvrpresetmodel']) {
@@ -143,7 +159,7 @@ addInstallButton('seedvrupscaler', 'seedvr2_image_upscaler', 'seedvr2_image_upsc
             }
         },
         'Upscale this image/video using SeedVR2 AI upscaler',
-        null,   // mediaTypes: null = images + videos
+        ['image', 'video'],  // mediaTypes: not for audio
         false,  // isDefault: stays in "More" dropdown
         true    // showInHistory
     );
