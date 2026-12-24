@@ -1178,15 +1178,56 @@ public class SeedVR2UpscalerExtension : Extension
         input.ExtraMeta.Remove("used_embeddings");
         input.ExtraMeta.Remove("prompted_loras");
         input.ExtraMeta.Remove(SourceMetadataKey, out object suppliedMetadata);
+        if (!isVideo)
+        {
+            CaptureSourceExif(input, (ImageFile)media, label);
+        }
         try
         {
             string sidecar = path is null ? null : $"{path.BeforeLast('.')}.swarm.json";
             string metadata = System.IO.File.Exists(sidecar) ? System.IO.File.ReadAllText(sidecar) : media.GetMetadata();
+            // For a JPG without SwarmUI metadata, core returns the EXIF camera model instead.
+            if (metadata is not null && !metadata.TrimStart().StartsWith('{'))
+            {
+                metadata = null;
+            }
             InheritSourceMetadata(input, string.IsNullOrWhiteSpace(metadata) ? suppliedMetadata as string : metadata);
         }
         catch (Exception ex)
         {
             Logs.Debug($"{label}: Could not use the source's metadata: {ex.ReadableString()}");
+        }
+    }
+
+    /// <summary>Stores the EXIF profile of a source image in <see cref="PendingSourceExif"/>, for <see cref="HandleSeedVR2PostBatch"/> to write into the saved output.</summary>
+    /// <remarks>Called from <see cref="PrepareFileUpscaleInput"/> rather than the workflow step, because with a remote SwarmUI backend the workflow
+    /// is built on the remote server, while the output is saved by this one. Kept in a static map (not ExtraMeta) so it stays out of the metadata.</remarks>
+    /// <param name="input">The user input of the request.</param>
+    /// <param name="sourceImage">The source image.</param>
+    /// <param name="label">Name of the source parameter, for logging.</param>
+    private static void CaptureSourceExif(T2IParamInput input, ImageFile sourceImage, string label)
+    {
+        PruneStalePending(PendingSourceExif, "EXIF");
+        string pendingKey = GetPendingKey(input);
+        if (pendingKey is null)
+        {
+            Logs.Debug("SeedVR2 EXIF: No user session available, skipping EXIF preservation.");
+            return;
+        }
+        try
+        {
+            IExifProfile sourceExif = sourceImage.ToMagick.GetExifProfile();
+            if (sourceExif is null || sourceExif.Values.Count == 0)
+            {
+                Logs.Info($"SeedVR2 EXIF: No EXIF data found in the source of {label}");
+                return;
+            }
+            PendingSourceExif[pendingKey] = (sourceExif.ToByteArray(), Environment.TickCount64 + PendingEntryTimeoutMs);
+            Logs.Info($"SeedVR2 EXIF: Captured {sourceExif.Values.Count} tags from the source of {label} (request {pendingKey})");
+        }
+        catch (Exception ex)
+        {
+            Logs.Debug($"SeedVR2 EXIF: Could not extract EXIF from the source of {label}: {ex.Message}");
         }
     }
 
@@ -1439,36 +1480,9 @@ public class SeedVR2UpscalerExtension : Extension
         g.CurrentMedia = GetUpscaledMedia(loadedImage, upscalerNode, resolution, origWidth, origHeight);
         g.CurrentMedia.DataType = WGNodeData.DT_IMAGE;
 
-        // 8. Extract source EXIF (for EXIF preservation)
-        // Store in static dictionary (not ExtraMeta) to avoid serialization into image metadata
-        PruneStalePending(PendingSourceExif, "EXIF");
+        // 8. Source EXIF is captured in PrepareFileUpscaleInput, as the server that saves the output isn't always the one that builds the workflow.
         PruneStalePending(PendingColorMatch, "ColorMatch");
         string pendingKey = GetPendingKey(g.UserInput);
-        if (pendingKey is null)
-        {
-            Logs.Debug("SeedVR2 EXIF: No user session available, skipping EXIF preservation.");
-        }
-        else
-        {
-            try
-            {
-                // Read from the already-decoded frame rather than re-reading the file.
-                IExifProfile sourceExif = sourceImage.ToMagick.GetExifProfile();
-                if (sourceExif is not null && sourceExif.Values.Count > 0)
-                {
-                    PendingSourceExif[pendingKey] = (sourceExif.ToByteArray(), Environment.TickCount64 + PendingEntryTimeoutMs);
-                    Logs.Info($"SeedVR2 EXIF: Captured {sourceExif.Values.Count} tags from {sourceDesc} (request {pendingKey})");
-                }
-                else
-                {
-                    Logs.Info($"SeedVR2 EXIF: No EXIF data found in source {sourceDesc}");
-                }
-            }
-            catch (Exception ex)
-            {
-                Logs.Debug($"SeedVR2: Could not extract EXIF from {sourceDesc}: {ex.Message}");
-            }
-        }
 
         // 8b. Stash the source image's global CIELAB statistics so the tiled upscaler's output can be
         // re-harmonized once, globally, in HandleSeedVR2PostGeneration. The tiled node's own per-tile
@@ -2051,7 +2065,7 @@ public class SeedVR2UpscalerExtension : Extension
     /// <param name="p">The post-generation event parameters.</param>
     private static void HandleSeedVR2PostGeneration(T2IEngine.PostGenerationEventParams p)
     {
-        // EXIF is extracted during workflow generation in GenerateSeedVR2ImageFileWorkflow; applied in HandleSeedVR2PostBatch.
+        // EXIF is captured in PrepareFileUpscaleInput; applied in HandleSeedVR2PostBatch.
         if (PendingColorMatch.IsEmpty)
         {
             return;
@@ -2178,27 +2192,28 @@ public class SeedVR2UpscalerExtension : Extension
                 batchData.Add(file.RawData);
             }
         }
-        int matched = 0;
-        foreach ((string filePath, Task<byte[]> saveTask) in savingFiles)
+        // Checked concurrently: the list includes other requests' files, and one of those may take long to convert (eg a video).
+        bool[] results = await Task.WhenAll(savingFiles.Select(async entry =>
         {
             byte[] savedData;
             try
             {
-                savedData = await saveTask;
+                savedData = await entry.Value;
             }
             catch (Exception)
             {
-                continue; // Conversion failed, so there is no file. Core has already logged the error.
+                return false; // Conversion failed, so there is no file. Core has already logged the error.
             }
             if (savedData is null || !batchData.Contains(savedData))
             {
-                continue;
+                return false;
             }
-            matched++;
             // Small delay to ensure file is fully written
             await Task.Delay(100);
-            ApplySourceExifToFile(filePath, exifBytes);
-        }
+            ApplySourceExifToFile(entry.Key, exifBytes);
+            return true;
+        }));
+        int matched = results.Count(r => r);
         Logs.Info($"SeedVR2 EXIF: Processed {matched} saved file(s) for {images.Length} output(s)");
     }
 
