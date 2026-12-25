@@ -142,6 +142,9 @@ public class SeedVR2UpscalerExtension : Extension
     /// <summary>Filenames of the user-added models, as of the last <see cref="ScanForDiscoveredModels"/>. Never modified, only replaced as a whole, so any thread can read it.</summary>
     private static volatile string[] DiscoveredModels = [];
 
+    /// <summary>Held for all of <see cref="ScanForDiscoveredModels"/>, so that a scan which started earlier can't replace the result of a later one.</summary>
+    private static readonly LockObject DiscoveredModelsLock = new();
+
     /// <summary>How long to wait before <see cref="GetLocalVramGiB"/> tries again after it could not detect a GPU, in milliseconds.</summary>
     private const long LocalVramRetryMs = 60 * 1000;
 
@@ -225,27 +228,30 @@ public class SeedVR2UpscalerExtension : Extension
     /// Runs at startup, and whenever SwarmUI refreshes its models or the model paths are changed.</summary>
     public static void ScanForDiscoveredModels()
     {
-        // Sorted, and without duplicates if multiple roots have the same file: the node loads models by filename only, so those are the same choice.
-        SortedSet<string> found = new(StringComparer.Ordinal);
-        foreach (string modelDir in GetSeedVR2ModelDirectories())
+        lock (DiscoveredModelsLock)
         {
-            try
+            // Sorted, and without duplicates if multiple roots have the same file: the node loads models by filename only, so those are the same choice.
+            SortedSet<string> found = new(StringComparer.Ordinal);
+            foreach (string modelDir in GetSeedVR2ModelDirectories())
             {
-                if (Directory.Exists(modelDir))
+                try
                 {
-                    // Not recursive, as the node doesn't look in subdirectories either
-                    found.UnionWith(Directory.EnumerateFiles(modelDir).Select(Path.GetFileName).Where(IsUserModelFile));
+                    if (Directory.Exists(modelDir))
+                    {
+                        // Not recursive, as the node doesn't look in subdirectories either
+                        found.UnionWith(Directory.EnumerateFiles(modelDir).Select(Path.GetFileName).Where(IsUserModelFile));
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Logs.Warning($"SeedVR2: Could not list the models in '{modelDir}': {ex.Message}");
                 }
             }
-            catch (Exception ex)
+            if (!found.SetEquals(DiscoveredModels))
             {
-                Logs.Warning($"SeedVR2: Could not list the models in '{modelDir}': {ex.Message}");
+                Logs.Info($"SeedVR2: Found {found.Count} user-added model(s){(found.Count == 0 ? "" : $": {found.JoinString(", ")}")}");
+                DiscoveredModels = [.. found];
             }
-        }
-        if (!found.SetEquals(DiscoveredModels))
-        {
-            Logs.Info($"SeedVR2: Found {found.Count} user-added model(s){(found.Count == 0 ? "" : $": {found.JoinString(", ")}")}");
-            DiscoveredModels = [.. found];
         }
     }
 

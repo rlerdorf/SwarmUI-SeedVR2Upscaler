@@ -306,14 +306,14 @@ public static class SeedVR2DeviceUtils
         return (lines.Count(line => line.TrimStart().StartsWith("device#", StringComparison.OrdinalIgnoreCase)), result != ToolResult.Failed);
     }
 
-    /// <summary>Gets the VRAM of the largest AMD GPU with hipInfo on Windows, or with rocm-smi elsewhere. The result is null if no size was found,
-    /// which is only final if the tool isn't installed.</summary>
+    /// <summary>Gets the VRAM of the largest AMD GPU with hipInfo on Windows, or with rocm-smi elsewhere. The result is null if no size was found.
+    /// That is never final: the tool may have failed, or it may be installed later (hipInfo also comes with a ComfyUI backend, which can be added at any time).</summary>
     private static (double?, bool) ProbeAmdVramGiB()
     {
         bool isWindows = OperatingSystem.IsWindows();
-        ToolResult result = isWindows ? RunGpuTool(FindHipInfoPath(), "", out string[] lines) : RunGpuTool("rocm-smi", "--showmeminfo vram --csv", out lines);
+        _ = isWindows ? RunGpuTool(FindHipInfoPath(), "", out string[] lines) : RunGpuTool("rocm-smi", "--showmeminfo vram --csv", out lines);
         double vramGiB = lines.Select(line => isWindows ? ParseHipInfoVramGiB(line) : ParseRocmSmiVramGiB(line)).DefaultIfEmpty(0).Max();
-        return vramGiB > 0 ? (vramGiB, true) : (null, result == ToolResult.NotInstalled);
+        return vramGiB > 0 ? (vramGiB, true) : (null, false);
     }
 
     /// <summary>Reads the total VRAM of a GPU from a line of hipInfo's output, eg "memInfo.total: 19.98 GB" or "totalGlobalMem: 19.98 GB".
