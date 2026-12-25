@@ -1,12 +1,10 @@
-using System;
-using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
-using System.Linq;
 using System.Runtime.CompilerServices;
-using System.Threading;
 using FreneticUtilities.FreneticExtensions;
+using FreneticUtilities.FreneticToolkit;
 using Newtonsoft.Json.Linq;
 using SwarmUI.Accounts;
 using SwarmUI.Backends;
@@ -20,7 +18,9 @@ namespace SeedVR2Upscaler;
 /// <summary>Helper utilities for SeedVR2 device option discovery and selection.</summary>
 public static class SeedVR2DeviceUtils
 {
-    /// <summary>Builds a list of possible offload devices.</summary>
+    /// <summary>Builds the list of possible offload devices, for the parameter's dropdown. Core calls this for every parameter list request,
+    /// and to validate the parameter whenever it is set.</summary>
+    /// <param name="session">The session that asks. Not used, all users have the same devices.</param>
     public static List<string> GetSeedVR2OffloadDeviceValues(Session session)
     {
         return [.. GetAllOffloadDevices().Select(v => $"{v}///{v}")];
@@ -112,557 +112,256 @@ public static class SeedVR2DeviceUtils
         }
     }
 
-    /// <summary>
-    /// Lock protecting <see cref="_rocmCache"/> and <see cref="_amdVramCache"/>.
-    /// A lock (rather than Lazy) is used so transient failures can be retried on the next call.
-    /// </summary>
-    private static readonly object _rocmProbeLock = new();
-
-    /// <summary>
-    /// Cached ROCm GPU count. Null means not yet probed or last probe was transient (will retry after backoff).
-    /// Set to a non-null value only on definitive results: rocm-smi not installed, or successful probe.
-    /// </summary>
-    private static int? _rocmCache = null;
-
-    /// <summary>
-    /// Environment.TickCount64 value after which a transient failure may be retried.
-    /// Zero means no backoff is active.
-    /// </summary>
-    private static long _rocmRetryAfter = 0;
-
-    /// <summary>
-    /// Cached AMD VRAM amount in GiB. Null means not yet probed or last probe was transient.
-    /// </summary>
-    private static double? _amdVramCache = null;
-
-    /// <summary>
-    /// Environment.TickCount64 value after which a transient AMD VRAM failure may be retried.
-    /// </summary>
-    private static long _amdVramRetryAfter = 0;
-
-    /// <summary>
-    /// Attempts to count AMD GPUs. Tries rocm-smi first (Linux); if rocm-smi is not installed,
-    /// falls back to hipInfo.exe (Windows HIP SDK). Returns 0 only if both tools are unavailable
-    /// or all probes fail. On ROCm/HIP systems, AMD GPUs are exposed to PyTorch as cuda:X devices.
-    /// Definitive results are cached permanently; transient failures apply a 60s backoff before retry.
-    /// </summary>
-    private static int CountRocmGpus()
+    /// <summary>Caches what a probe of the local GPUs found, as probes start external programs. A final result is kept until SwarmUI is restarted,
+    /// as GPUs don't change while it runs. After a failure, the probe is tried again on the first call that is at least a minute later.</summary>
+    /// <typeparam name="T">Type of the result.</typeparam>
+    /// <param name="probe">Gets the result, and whether that is final. If not, it is what callers get until the next try.</param>
+    private class ProbeCache<T>(Func<(T Result, bool IsFinal)> probe)
     {
-        lock (_rocmProbeLock)
+        /// <summary>Held while probing, so that simultaneous callers wait for one probe rather than each start their own.</summary>
+        private readonly LockObject ProbeLock = new();
+
+        /// <summary>The latest result.</summary>
+        private T Result;
+
+        /// <summary>Whether <see cref="Result"/> is final.</summary>
+        private bool IsFinal;
+
+        /// <summary><see cref="Environment.TickCount64"/> value from which on a failed probe may be tried again.</summary>
+        private long RetryAt;
+
+        /// <summary>Gets the cached result, or probes if there is none.</summary>
+        public T Get()
         {
-            if (_rocmCache.HasValue)
+            lock (ProbeLock)
             {
-                return _rocmCache.Value;
+                if (!IsFinal && Environment.TickCount64 >= RetryAt)
+                {
+                    (Result, IsFinal) = probe();
+                    RetryAt = Environment.TickCount64 + 60_000;
+                }
+                return Result;
             }
-            if (_rocmRetryAfter != 0 && Environment.TickCount64 < _rocmRetryAfter)
-            {
-                return 0; // backoff active — skip probe and return 0
-            }
-            (int count, bool permanent) = ProbeRocmGpuCount();
-            if (permanent)
-            {
-                _rocmCache = count;
-            }
-            else
-            {
-                _rocmRetryAfter = Environment.TickCount64 + 60_000; // retry in 60s
-            }
-            return count;
         }
     }
 
-    /// <summary>
-    /// Runs rocm-smi to count AMD GPUs. Returns (count, permanent) where permanent=true means
-    /// the result is definitive and should be cached; permanent=false means a transient failure
-    /// occurred and the caller should retry next time. If rocm-smi is not installed (ENOENT),
-    /// delegates to <see cref="ProbeHipInfoGpuCount"/> as a fallback before returning.
-    /// </summary>
-    private static (int Count, bool Permanent) ProbeRocmGpuCount()
+    /// <summary>Cache for <see cref="GetNvidiaGpus"/>. Finding none isn't final, as the result is the same if nvidia-smi can't reach the driver.</summary>
+    private static readonly ProbeCache<NvidiaUtil.NvidiaInfo[]> NvidiaGpus = new(() => NvidiaUtil.QueryNvidia() is { Length: > 0 } gpus ? (gpus, true) : ([], false));
+
+    /// <summary>Cached number of AMD GPUs.</summary>
+    private static readonly ProbeCache<int> AmdGpuCount = new(ProbeAmdGpuCount);
+
+    /// <summary>Cache for <see cref="DetectAmdVramGiB"/>.</summary>
+    private static readonly ProbeCache<double?> AmdVramGiB = new(ProbeAmdVramGiB);
+
+    /// <summary>Gets the NVIDIA GPUs of this machine, or an empty array if there are none. Unlike <see cref="NvidiaUtil.QueryNvidia"/>, which
+    /// runs nvidia-smi again if its last result is over a second old, this keeps the first result. So only use what doesn't change, ie the
+    /// number of GPUs, their names and their total memory.</summary>
+    public static NvidiaUtil.NvidiaInfo[] GetNvidiaGpus()
     {
-        const int BudgetMs = 5000;
-        Stopwatch sw = Stopwatch.StartNew();
-        Process p = null;
-        Task<string> stdoutTask = null;
-        Task stderrTask = null;
-        bool definitive = false;
+        return NvidiaGpus.Get();
+    }
+
+    /// <summary>Gets the VRAM of the largest AMD GPU of this machine in GiB, or null if there is none or it can't be read.</summary>
+    public static double? DetectAmdVramGiB()
+    {
+        return AmdVramGiB.Get();
+    }
+
+    /// <summary>How running a GPU query tool ended.</summary>
+    private enum ToolResult
+    {
+        /// <summary>The tool ran and reported success.</summary>
+        Success,
+
+        /// <summary>The tool is not installed.</summary>
+        NotInstalled,
+
+        /// <summary>The tool could not be started, reported an error, or took too long.</summary>
+        Failed
+    }
+
+    /// <summary>Runs a GPU query tool, for at most 5 seconds.</summary>
+    /// <param name="exe">Name or path of the program.</param>
+    /// <param name="args">Command line arguments.</param>
+    /// <param name="lines">The lines that the tool printed, or an empty array if it did not succeed.</param>
+    private static ToolResult RunGpuTool(string exe, string args, out string[] lines)
+    {
+        lines = [];
+        long deadline = Environment.TickCount64 + 5000;
+        int remainingMs() => (int)Math.Max(0, deadline - Environment.TickCount64);
+        Process process;
         try
         {
-            ProcessStartInfo psi = new("rocm-smi", "--showid --csv")
+            process = Process.Start(new ProcessStartInfo(exe, args)
             {
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 UseShellExecute = false,
-                CreateNoWindow = true,
-            };
-            // Catch process-launch failures separately to distinguish "not installed" (permanent)
-            // from other launch errors like permission denied or transient env issues (transient).
-            // Win32Exception with NativeErrorCode 2 = ENOENT/ERROR_FILE_NOT_FOUND = not installed.
-            try { p = Process.Start(psi); }
-            catch (Win32Exception ex) when (ex.NativeErrorCode == 2) { return ProbeHipInfoGpuCount(); }  // rocm-smi absent — try hipInfo fallback
-            catch { return (0, false); }                                                                  // other launch error — transient
-            if (p is null)
-            {
-                return (0, true);
-            }
-            // Drain stdout and stderr concurrently to prevent pipe buffer deadlocks.
-            // Each wait uses the remaining fraction of the overall 5s budget.
-            stdoutTask = p.StandardOutput.ReadToEndAsync();
-            stderrTask = p.StandardError.ReadToEndAsync();
-            int ioRemaining = BudgetMs - (int)sw.ElapsedMilliseconds;
-            if (ioRemaining <= 0 || !Task.WhenAll(stdoutTask, stderrTask).Wait(ioRemaining))
-            {
-                return (0, false); // transient timeout — finally kills and observes tasks
-            }
-            int exitRemaining = BudgetMs - (int)sw.ElapsedMilliseconds;
-            if (exitRemaining <= 0 || !p.WaitForExit(exitRemaining))
-            {
-                return (0, false); // transient timeout — finally kills
-            }
-            if (p.ExitCode != 0)
-            {
-                return (0, false); // unexpected exit code — treat as transient
-            }
-            int count = 0;
-            bool firstLine = true;
-            foreach (string line in stdoutTask.Result.Split('\n'))
-            {
-                if (firstLine) { firstLine = false; continue; } // skip header
-                if (!string.IsNullOrWhiteSpace(line))
-                {
-                    count++;
-                }
-            }
-            definitive = true;
-            return (count, true); // clean result (including 0 GPUs) — cache permanently
+                CreateNoWindow = true
+            });
+        }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == 2) // ENOENT on Linux, ERROR_FILE_NOT_FOUND on Windows
+        {
+            return ToolResult.NotInstalled;
         }
         catch
         {
-            return (0, false); // unexpected exception — treat as transient
+            return ToolResult.Failed;
         }
-        finally
+        using (process)
         {
-            if (!definitive && p is not null)
+            // Read both streams at the same time, as the process blocks if either pipe is full.
+            Task<string> stdout = process.StandardOutput.ReadToEndAsync();
+            Task<string> stderr = process.StandardError.ReadToEndAsync();
+            try
             {
-                // Ensure the process is terminated on every non-success path, including exceptions.
-                // Disposing Process does not kill the child — explicit kill is required.
-                KillProcess(p);
-                // Observe in-flight read tasks so their exceptions don't go unobserved.
-                try { Task.WhenAll(stdoutTask ?? Task.CompletedTask, stderrTask ?? Task.CompletedTask).Wait(1000); } catch { }
+                if (Task.WaitAll([stdout, stderr], remainingMs()) && process.WaitForExit(remainingMs()) && process.ExitCode == 0)
+                {
+                    lines = stdout.Result.Split('\n');
+                    return ToolResult.Success;
+                }
             }
-            p?.Dispose();
+            catch
+            {
+                // Handled like any other failure below.
+            }
+            KillProcess(process);
+            try
+            {
+                Task.WaitAll([stdout, stderr], 1000);
+            }
+            catch
+            {
+                // Only waited for so that their exceptions count as observed.
+            }
+            return ToolResult.Failed;
         }
     }
 
-    /// <summary>
-    /// On Windows, attempts to locate hipInfo.exe alongside the ComfyUI Python executable.
-    /// hipInfo.exe ships with the AMD HIP SDK and is placed in the same Scripts folder as python.exe.
-    /// Uses NetworkBackendUtils.ConfigurePythonExeFor (the same logic SwarmUI uses) to resolve
-    /// the Python executable path, then checks for hipInfo.exe next to it.
-    /// Falls back to a plain "hipInfo" PATH lookup if not found.
-    /// </summary>
+    /// <summary>Kills a process and its children if it's still running.</summary>
+    /// <param name="process">The process to kill.</param>
+    private static void KillProcess(Process process)
+    {
+        try
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+                process.WaitForExit(2000); // Not indefinitely, as a process that is stuck in a driver call may not end
+            }
+        }
+        catch
+        {
+            // It may have exited between the check and the kill.
+        }
+    }
+
+    /// <summary>Finds hipInfo, a tool of the AMD HIP SDK. On Windows this is next to the python.exe that a ComfyUI backend uses, if it's there.
+    /// Otherwise returns the plain name, to have it looked up in PATH.</summary>
     private static string FindHipInfoPath()
     {
         if (!OperatingSystem.IsWindows())
         {
-            return "hipInfo"; // Linux/macOS: rely on PATH
+            return "hipInfo";
         }
-        foreach (var backendData in Program.Backends.AllBackends.Values)
+        foreach (BackendHandler.BackendData backendData in Program.Backends.AllBackends.Values)
         {
-            if (backendData?.AbstractBackend is not ComfyUISelfStartBackend backend)
-            {
-                continue;
-            }
-            string script = backend.Settings?.StartScript;
-            if (string.IsNullOrEmpty(script))
+            if (backendData?.AbstractBackend is not ComfyUISelfStartBackend { Settings.StartScript: { Length: > 0 } script })
             {
                 continue;
             }
             try
             {
-                // Let SwarmUI's own resolver find python.exe — hipInfo.exe sits next to it.
-                ProcessStartInfo probe = new() { FileName = "python" };
-                NetworkBackendUtils.ConfigurePythonExeFor(script, "hipInfo-finder", probe, out _, out _);
-                string pythonDir = Path.GetDirectoryName(probe.FileName);
-                if (!string.IsNullOrEmpty(pythonDir))
+                // This is how core finds the python.exe to launch the backend with.
+                ProcessStartInfo python = new() { FileName = "python" };
+                NetworkBackendUtils.ConfigurePythonExeFor(script, "hipInfo-finder", python, out _, out _);
+                string pythonDir = Path.GetDirectoryName(python.FileName);
+                if (!string.IsNullOrEmpty(pythonDir) && File.Exists(Path.Combine(pythonDir, "hipInfo.exe")))
                 {
-                    string hipInfoPath = Path.Combine(pythonDir, "hipInfo.exe");
-                    if (File.Exists(hipInfoPath))
-                    {
-                        return hipInfoPath;
-                    }
+                    return Path.Combine(pythonDir, "hipInfo.exe");
                 }
             }
             catch
             {
-                // ignore — try next backend or fall back to PATH
+                // Try the next backend.
             }
         }
-        return "hipInfo"; // fall back to PATH
+        return "hipInfo";
     }
 
-    /// <summary>
-    /// Fallback GPU probe using hipInfo.exe, which ships with the AMD HIP SDK for Windows.
-    /// Run with no arguments; counts output lines starting with "device#", one per GPU.
-    /// Example output line: "device#                           0"
-    /// Returns (count, permanent) using the same semantics as <see cref="ProbeRocmGpuCount"/>.
-    /// </summary>
-    private static (int Count, bool Permanent) ProbeHipInfoGpuCount()
+    /// <summary>Counts the AMD GPUs with rocm-smi, or with hipInfo if that isn't installed (eg on Windows). The count is final unless a tool failed.</summary>
+    private static (int, bool) ProbeAmdGpuCount()
     {
-        const int BudgetMs = 5000;
-        Stopwatch sw = Stopwatch.StartNew();
-        Process p = null;
-        Task<string> stdoutTask = null;
-        Task stderrTask = null;
-        bool definitive = false;
-        try
+        ToolResult result = RunGpuTool("rocm-smi", "--showid --csv", out string[] lines);
+        if (result == ToolResult.Success)
         {
-            string hipInfoExe = FindHipInfoPath();
-            ProcessStartInfo psi = new(hipInfoExe)
-            {
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-            };
-            try { p = Process.Start(psi); }
-            catch (Win32Exception ex) when (ex.NativeErrorCode == 2) { return (0, true); }  // hipInfo not installed — permanent
-            catch { return (0, false); }                                                      // other launch error — transient
-            if (p is null)
-            {
-                return (0, true);
-            }
-            stdoutTask = p.StandardOutput.ReadToEndAsync();
-            stderrTask = p.StandardError.ReadToEndAsync();
-            int ioRemaining = BudgetMs - (int)sw.ElapsedMilliseconds;
-            if (ioRemaining <= 0 || !Task.WhenAll(stdoutTask, stderrTask).Wait(ioRemaining))
-            {
-                return (0, false); // transient timeout
-            }
-            int exitRemaining = BudgetMs - (int)sw.ElapsedMilliseconds;
-            if (exitRemaining <= 0 || !p.WaitForExit(exitRemaining))
-            {
-                return (0, false); // transient timeout
-            }
-            if (p.ExitCode != 0)
-            {
-                return (0, false); // unexpected exit code — transient
-            }
-            int count = 0;
-            foreach (string line in stdoutTask.Result.Split('\n'))
-            {
-                if (line.TrimStart().StartsWith("device#", StringComparison.OrdinalIgnoreCase))
-                {
-                    count++;
-                }
-            }
-            definitive = true;
-            return (count, true);
+            return (lines.Skip(1).Count(line => !string.IsNullOrWhiteSpace(line)), true); // The first line is the CSV header
         }
-        catch
+        if (result == ToolResult.NotInstalled)
         {
-            return (0, false);
+            result = RunGpuTool(FindHipInfoPath(), "", out lines);
         }
-        finally
-        {
-            if (!definitive && p is not null)
-            {
-                KillProcess(p);
-                try { Task.WhenAll(stdoutTask ?? Task.CompletedTask, stderrTask ?? Task.CompletedTask).Wait(1000); } catch { }
-            }
-            p?.Dispose();
-        }
+        // hipInfo prints a line like "device#                           0" for each GPU
+        return (lines.Count(line => line.TrimStart().StartsWith("device#", StringComparison.OrdinalIgnoreCase)), result != ToolResult.Failed);
     }
 
-    /// <summary>
-    /// Attempts to detect AMD GPU VRAM in GiB using hipInfo.exe (Windows HIP SDK) or rocm-smi (Linux).
-    /// Returns null if AMD tools are unavailable or detection fails.
-    /// Result is cached after successful detection; transient failures apply a 60s backoff.
-    /// </summary>
-    public static double? DetectAmdVramGiB()
+    /// <summary>Gets the VRAM of the largest AMD GPU with hipInfo on Windows, or with rocm-smi elsewhere. The result is null if no size was found.
+    /// That is never final: the tool may have failed, or it may be installed later (hipInfo also comes with a ComfyUI backend, which can be added at any time).</summary>
+    private static (double?, bool) ProbeAmdVramGiB()
     {
-        lock (_rocmProbeLock)
-        {
-            if (_amdVramCache.HasValue)
-            {
-                return _amdVramCache.Value;
-            }
-            if (_amdVramRetryAfter != 0 && Environment.TickCount64 < _amdVramRetryAfter)
-            {
-                return null; // backoff active
-            }
-
-            double? result = OperatingSystem.IsWindows()
-                ? ProbeHipInfoVramGiB()
-                : ProbeRocmSmiVramGiB();
-
-            if (result.HasValue)
-            {
-                _amdVramCache = result;
-            }
-            else
-            {
-                _amdVramRetryAfter = Environment.TickCount64 + 60_000; // retry in 60s
-            }
-            return result;
-        }
+        bool isWindows = OperatingSystem.IsWindows();
+        _ = isWindows ? RunGpuTool(FindHipInfoPath(), "", out string[] lines) : RunGpuTool("rocm-smi", "--showmeminfo vram --csv", out lines);
+        double vramGiB = lines.Select(line => isWindows ? ParseHipInfoVramGiB(line) : ParseRocmSmiVramGiB(line)).DefaultIfEmpty(0).Max();
+        return vramGiB > 0 ? (vramGiB, true) : (null, false);
     }
 
-    /// <summary>
-    /// Windows: queries hipInfo.exe for total GPU memory.
-    /// Parses lines of the form "memInfo.total: 19.98 GB" or "totalGlobalMem: 19.98 GB".
-    /// Returns the largest value found across all devices, or null on failure.
-    /// </summary>
-    private static double? ProbeHipInfoVramGiB()
+    /// <summary>Reads the total VRAM of a GPU from a line of hipInfo's output, eg "memInfo.total: 19.98 GB" or "totalGlobalMem: 19.98 GB".
+    /// Returns 0 for any other line.</summary>
+    /// <param name="line">The line of output.</param>
+    private static double ParseHipInfoVramGiB(string line)
     {
-        const int BudgetMs = 5000;
-        Stopwatch sw = Stopwatch.StartNew();
-        Process p = null;
-        Task<string> stdoutTask = null;
-        Task stderrTask = null;
-        bool definitive = false;
-        try
+        string[] parts = line.Split([' ', '\t', '\r'], StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0 || !(parts[0].StartsWith("memInfo.total:", StringComparison.OrdinalIgnoreCase) || parts[0].StartsWith("totalGlobalMem:", StringComparison.OrdinalIgnoreCase)))
         {
-            string hipInfoExe = FindHipInfoPath();
-            ProcessStartInfo psi = new(hipInfoExe)
-            {
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-            };
-            try { p = Process.Start(psi); }
-            catch (Win32Exception ex) when (ex.NativeErrorCode == 2) { return null; } // hipInfo not installed — permanent
-            catch { return null; }                                                      // other launch error — transient
-            if (p is null)
-            {
-                return null;
-            }
-            // Drain stdout and stderr concurrently to prevent pipe buffer deadlocks.
-            stdoutTask = p.StandardOutput.ReadToEndAsync();
-            stderrTask = p.StandardError.ReadToEndAsync();
-            int ioRemaining = BudgetMs - (int)sw.ElapsedMilliseconds;
-            if (ioRemaining <= 0 || !Task.WhenAll(stdoutTask, stderrTask).Wait(ioRemaining))
-            {
-                return null; // transient timeout
-            }
-            int exitRemaining = BudgetMs - (int)sw.ElapsedMilliseconds;
-            if (exitRemaining <= 0 || !p.WaitForExit(exitRemaining))
-            {
-                return null; // transient timeout
-            }
-            if (p.ExitCode != 0)
-            {
-                return null;
-            }
-            double maxVram = 0;
-            foreach (string line in stdoutTask.Result.Split('\n'))
-            {
-                string trimmed = line.Trim();
-                if (!trimmed.StartsWith("memInfo.total:", StringComparison.OrdinalIgnoreCase) &&
-                    !trimmed.StartsWith("totalGlobalMem:", StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-                string[] parts = trimmed.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
-                for (int i = 0; i < parts.Length; i++)
-                {
-                    if (parts[i].Equals("GB", StringComparison.OrdinalIgnoreCase) && i > 0)
-                    {
-                        string numberStr = parts[i - 1].TrimEnd(',', ':', ';');
-                        if (double.TryParse(numberStr, System.Globalization.NumberStyles.Any,
-                            System.Globalization.CultureInfo.InvariantCulture, out double gib) && gib > maxVram)
-                        {
-                            maxVram = gib;
-                        }
-                        break;
-                    }
-                }
-            }
-            definitive = true;
-            return maxVram > 0 ? maxVram : null;
+            return 0;
         }
-        catch
-        {
-            return null;
-        }
-        finally
-        {
-            if (!definitive && p is not null)
-            {
-                KillProcess(p);
-                try { Task.WhenAll(stdoutTask ?? Task.CompletedTask, stderrTask ?? Task.CompletedTask).Wait(1000); } catch { }
-            }
-            p?.Dispose();
-        }
+        int unit = Array.FindIndex(parts, part => part.Equals("GB", StringComparison.OrdinalIgnoreCase));
+        return unit > 0 && double.TryParse(parts[unit - 1].TrimEnd(',', ':', ';'), NumberStyles.Any, CultureInfo.InvariantCulture, out double gib) ? gib : 0;
     }
 
-    /// <summary>
-    /// Linux: queries rocm-smi for total VRAM across all AMD GPUs.
-    /// Returns the largest value found, or null if rocm-smi is unavailable or the probe fails.
-    /// </summary>
-    private static double? ProbeRocmSmiVramGiB()
+    /// <summary>Reads the total VRAM of a GPU in GiB from a line of rocm-smi's CSV output, which has the number of bytes in the second column.
+    /// Returns 0 for any other line, eg the header.</summary>
+    /// <param name="line">The line of output.</param>
+    private static double ParseRocmSmiVramGiB(string line)
     {
-        const int BudgetMs = 5000;
-        Stopwatch sw = Stopwatch.StartNew();
-        Process p = null;
-        Task<string> stdoutTask = null;
-        Task stderrTask = null;
-        bool definitive = false;
-        try
-        {
-            ProcessStartInfo psi = new("rocm-smi", "--showmeminfo vram --csv")
-            {
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-            };
-            try { p = Process.Start(psi); }
-            catch (Win32Exception ex) when (ex.NativeErrorCode == 2) { return null; } // rocm-smi not installed — permanent
-            catch { return null; }
-            if (p is null)
-            {
-                return null;
-            }
-            stdoutTask = p.StandardOutput.ReadToEndAsync();
-            stderrTask = p.StandardError.ReadToEndAsync();
-            int ioRemaining = BudgetMs - (int)sw.ElapsedMilliseconds;
-            if (ioRemaining <= 0 || !Task.WhenAll(stdoutTask, stderrTask).Wait(ioRemaining))
-            {
-                return null;
-            }
-            int exitRemaining = BudgetMs - (int)sw.ElapsedMilliseconds;
-            if (exitRemaining <= 0 || !p.WaitForExit(exitRemaining))
-            {
-                return null;
-            }
-            if (p.ExitCode != 0)
-            {
-                return null;
-            }
-            double maxVram = 0;
-            bool firstLine = true;
-            foreach (string line in stdoutTask.Result.Split('\n'))
-            {
-                if (firstLine) { firstLine = false; continue; } // skip header
-                string[] parts = line.Split(',');
-                if (parts.Length >= 2 && long.TryParse(parts[1].Trim(), out long bytes))
-                {
-                    double gib = bytes / (1024.0 * 1024.0 * 1024.0);
-                    if (gib > maxVram)
-                    {
-                        maxVram = gib;
-                    }
-                }
-            }
-            definitive = true;
-            return maxVram > 0 ? maxVram : null;
-        }
-        catch
-        {
-            return null;
-        }
-        finally
-        {
-            if (!definitive && p is not null)
-            {
-                KillProcess(p);
-                try { Task.WhenAll(stdoutTask ?? Task.CompletedTask, stderrTask ?? Task.CompletedTask).Wait(1000); } catch { }
-            }
-            p?.Dispose();
-        }
+        string[] parts = line.Split(',');
+        return parts.Length >= 2 && long.TryParse(parts[1].Trim(), out long bytes) ? bytes / (1024.0 * 1024.0 * 1024.0) : 0;
     }
 
-    /// <summary>
-    /// Kills a process safely, ignoring errors if it has already exited.
-    /// Uses a bounded wait after kill to avoid blocking indefinitely on processes
-    /// stuck in uninterruptible sleep.
-    /// </summary>
-    private static void KillProcess(Process p)
-    {
-        try
-        {
-            if (!p.HasExited)
-            {
-                p.Kill(entireProcessTree: true);
-                p.WaitForExit(2000); // bounded — process may linger in uninterruptible sleep
-            }
-        }
-        catch
-        {
-            // ignore — process may have exited between HasExited check and Kill
-        }
-    }
-
-    /// <summary>
-    /// Local replica of SeedVR2's python get_device_list() behavior (memory_manager.get_device_list).
-    /// Detects NVIDIA GPUs (via nvidia-smi), or AMD ROCm GPUs (via rocm-smi) when no NVIDIA GPUs are present,
-    /// or Apple MPS on macOS. Mixed NVIDIA+AMD systems will only list NVIDIA devices.
-    /// </summary>
+    /// <summary>Builds the list of offload devices that the SeedVR2 nodes would have on this machine, like get_device_list() in their
+    /// memory_manager.py: "none", "cpu" unless the only GPU is an Apple one, and all GPUs. AMD GPUs are only looked for if there is no NVIDIA GPU.
+    /// PyTorch names both "cuda:X".</summary>
     public static List<string> BuildLocalSeedVR2DeviceList()
     {
-        List<string> devs = [];
-        bool hasCuda = false;
-        bool hasMps = false;
-
-        // CUDA: enumerate NVIDIA GPUs
-        try
+        int gpus = GetNvidiaGpus().Length;
+        if (gpus == 0)
         {
-            NvidiaUtil.NvidiaInfo[] gpus = NvidiaUtil.QueryNvidia();
-            if (gpus is not null && gpus.Length > 0)
-            {
-                hasCuda = true;
-                for (int i = 0; i < gpus.Length; i++)
-                {
-                    devs.Add($"cuda:{i}");
-                }
-            }
+            gpus = AmdGpuCount.Get();
         }
-        catch
+        // The nodes ask PyTorch whether "mps" is available, which can't be done here. It is on practically any Mac.
+        bool hasMps = OperatingSystem.IsMacOS();
+        List<string> devices = ["none"];
+        if (gpus > 0 || !hasMps)
         {
-            // ignore
+            devices.Add("cpu");
         }
-
-        // ROCm: enumerate AMD GPUs (exposed as cuda:X in PyTorch)
-        // Only check if no NVIDIA GPUs were found (mixed setups are extremely rare)
-        if (!hasCuda)
+        devices.AddRange(Enumerable.Range(0, gpus).Select(i => $"cuda:{i}"));
+        if (hasMps)
         {
-            int rocmCount = CountRocmGpus();
-            if (rocmCount > 0)
-            {
-                hasCuda = true;
-                for (int i = 0; i < rocmCount; i++)
-                {
-                    devs.Add($"cuda:{i}");
-                }
-            }
+            devices.Add("mps");
         }
-
-        // MPS: best-effort detection (python checks torch.backends.mps.is_available()).
-        // SwarmUI doesn't have torch, so we approximate: macOS => potentially mps.
-        // This only affects the optional "cpu exclusion" behavior when MPS-only.
-        try
-        {
-            if (OperatingSystem.IsMacOS())
-            {
-                hasMps = true;
-                devs.Add("mps");
-            }
-        }
-        catch
-        {
-            // ignore
-        }
-
-        List<string> result = [];
-        result.Add("none");
-        // Mirror python logic: include cpu only if (has_cuda OR not has_mps)
-        if (hasCuda || !hasMps)
-        {
-            result.Add("cpu");
-        }
-        result.AddRange(devs);
-        return result.Count > 0 ? result : [];
+        return devices;
     }
 
     /// <summary>
@@ -731,13 +430,6 @@ public static class SeedVR2DeviceUtils
         return resolved;
     }
 
-    /// <summary>Back-compat wrapper for old call sites.</summary>
-    public static string ResolveSeedVR2VAEOffloadDevice(WorkflowGenerator g, T2IRegisteredParam<string> offloadParam, bool tiledVAE, bool cacheModel)
-    {
-        // VAE caching requires offload_device != none.
-        return ResolveSeedVR2OffloadDevice(g, offloadParam, requireNotNone: cacheModel, requireNotNoneReason: "'SeedVR2 Cache Model'");
-    }
-
     /// <summary>
     /// Returns the primary compute device for SeedVR2 model loading.
     /// Prefers CUDA GPUs (NVIDIA or AMD ROCm, both exposed as cuda:X), then MPS on macOS.
@@ -762,5 +454,3 @@ public static class SeedVR2DeviceUtils
         return "cuda:0";
     }
 }
-
-

@@ -1,6 +1,5 @@
 using System.Buffers.Binary;
 using System.IO;
-using System.Linq;
 using ImageMagick;
 using SwarmUI.Utils;
 

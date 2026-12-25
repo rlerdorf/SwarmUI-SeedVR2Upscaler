@@ -1,9 +1,8 @@
-using System.Collections.Concurrent;
 using System.IO;
 using System.Runtime.CompilerServices;
-using System.Linq;
 using System.Text.RegularExpressions;
 using FreneticUtilities.FreneticExtensions;
+using FreneticUtilities.FreneticToolkit;
 using Newtonsoft.Json.Linq;
 using SwarmUI.Accounts;
 using SwarmUI.Builtin_ComfyUIBackend;
@@ -12,7 +11,6 @@ using SwarmUI.Media;
 using SwarmUI.Text2Image;
 using ImageMagick;
 using SwarmUI.Utils;
-using Image = SwarmUI.Utils.Image;
 
 namespace SeedVR2Upscaler;
 
@@ -114,7 +112,7 @@ public class SeedVR2UpscalerExtension : Extension
     /// <summary>Subgroup for optional SeedVR2 image-upscaler node settings.</summary>
     public static T2IParamGroup SeedVR2ImageUpscalerGroup;
 
-    /// <summary>Model filename mapping from UI selection to actual model files.</summary>
+    /// <summary>Model filename mapping from UI selection to actual model files. Only has the built-in models, see <see cref="DiscoveredModels"/> for others.</summary>
     public static readonly Dictionary<string, string> DiTModelMap = new()
     {
         ["seedvr2-3b-q4"] = "seedvr2_ema_3b-Q4_K_M.gguf",
@@ -140,6 +138,24 @@ public class SeedVR2UpscalerExtension : Extension
 
     /// <summary>Supported model file extensions for discovery.</summary>
     private static readonly string[] SupportedModelExtensions = [".safetensors", ".gguf"];
+
+    /// <summary>Filenames of the user-added models, as of the last <see cref="ScanForDiscoveredModels"/>. Never modified, only replaced as a whole, so any thread can read it.</summary>
+    private static volatile string[] DiscoveredModels = [];
+
+    /// <summary>Held for all of <see cref="ScanForDiscoveredModels"/>, so that a scan which started earlier can't replace the result of a later one.</summary>
+    private static readonly LockObject DiscoveredModelsLock = new();
+
+    /// <summary>How long to wait before <see cref="GetLocalVramGiB"/> tries again after it could not detect a GPU, in milliseconds.</summary>
+    private const long LocalVramRetryMs = 60 * 1000;
+
+    /// <summary>Lock for <see cref="LocalVramGiB"/> and <see cref="LocalVramExpiresAt"/>.</summary>
+    private static readonly LockObject LocalVramLock = new();
+
+    /// <summary>Cached result of <see cref="GetLocalVramGiB"/>, valid until <see cref="LocalVramExpiresAt"/>.</summary>
+    private static double? LocalVramGiB;
+
+    /// <summary>When <see cref="LocalVramGiB"/> has to be detected again, as a value of <c>Environment.TickCount64</c>.</summary>
+    private static long LocalVramExpiresAt = 0;
 
     /// <summary>Temporary storage for source EXIF profiles, keyed by <see cref="GetPendingKey"/>. Avoids serialization into image metadata.</summary>
     private static readonly ConcurrentDictionary<string, (byte[] Exif, long ExpiresAt)> PendingSourceExif = new();
@@ -189,44 +205,53 @@ public class SeedVR2UpscalerExtension : Extension
         }
     }
 
-    /// <summary>Gets the SwarmUI model directory path for SeedVR2 models.</summary>
-    public static string GetSeedVR2ModelDirectory()
+    /// <summary>Gets the directories that SeedVR2 models can be in: 'seedvr2' in each of SwarmUI's model roots, the main root first.
+    /// These are the same paths that core tells ComfyUI to load "seedvr2" models from (see <see cref="ComfyUISelfStartBackend.EnsureComfyFile"/>).</summary>
+    public static string[] GetSeedVR2ModelDirectories()
     {
-        return Path.Combine(Program.ServerSettings.Paths.ActualModelRoot, "seedvr2");
+        // Split the same way as EnsureComfyFile does. Core's Paths.ActualModelRoots differs in that it retains spaces and empty entries.
+        string[] roots = Program.ServerSettings.Paths.ModelRoot.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        return [.. roots.Select(root => Utilities.CombinePathWithAbsolute(Environment.CurrentDirectory, root, "seedvr2"))];
     }
 
-    /// <summary>Scans the seedvr2 model directory and adds any new model files to DiTModelMap.</summary>
+    /// <summary>Returns true if a file in one of the model directories is a user-added model, ie one that the ComfyUI node can load but that isn't built-in.</summary>
+    /// <param name="fileName">The filename, without a path.</param>
+    private static bool IsUserModelFile(string fileName)
+    {
+        // The node checks the extension case-sensitively. It also lists VAE files as upscale models unless they have the exact name of its own VAE, but they can't be used as one.
+        return SupportedModelExtensions.Contains(Path.GetExtension(fileName))
+            && !fileName.Contains("vae", StringComparison.OrdinalIgnoreCase)
+            && !DiTModelMap.Values.Contains(fileName, StringComparer.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Updates <see cref="DiscoveredModels"/> from the files that are currently in the model directories.
+    /// Runs at startup, and whenever SwarmUI refreshes its models or the model paths are changed.</summary>
     public static void ScanForDiscoveredModels()
     {
-        string modelDir = GetSeedVR2ModelDirectory();
-
-        if (!Directory.Exists(modelDir))
+        lock (DiscoveredModelsLock)
         {
-            Directory.CreateDirectory(modelDir);
-            Logs.Info($"SeedVR2: Created model directory at {modelDir}");
-            return;
-        }
-
-        HashSet<string> knownFiles = new(DiTModelMap.Values, StringComparer.OrdinalIgnoreCase);
-        var discoveredCount = 0;
-
-        foreach (string file in Directory.GetFiles(modelDir))
-        {
-            string fileName = Path.GetFileName(file);
-
-            if (!SupportedModelExtensions.Contains(Path.GetExtension(file).ToLowerInvariant()) || knownFiles.Contains(fileName))
+            // Sorted, and without duplicates if multiple roots have the same file: the node loads models by filename only, so those are the same choice.
+            SortedSet<string> found = new(StringComparer.Ordinal);
+            foreach (string modelDir in GetSeedVR2ModelDirectories())
             {
-                continue;
+                try
+                {
+                    if (Directory.Exists(modelDir))
+                    {
+                        // Not recursive, as the node doesn't look in subdirectories either
+                        found.UnionWith(Directory.EnumerateFiles(modelDir).Select(Path.GetFileName).Where(IsUserModelFile));
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Logs.Warning($"SeedVR2: Could not list the models in '{modelDir}': {ex.Message}");
+                }
             }
-
-            // Use filename as both key and value for discovered models
-            DiTModelMap[fileName] = fileName;
-            discoveredCount++;
-        }
-
-        if (discoveredCount > 0)
-        {
-            Logs.Info($"SeedVR2: Discovered {discoveredCount} additional model(s) in {modelDir}");
+            if (!found.SetEquals(DiscoveredModels))
+            {
+                Logs.Info($"SeedVR2: Found {found.Count} user-added model(s){(found.Count == 0 ? "" : $": {found.JoinString(", ")}")}");
+                DiscoveredModels = [.. found];
+            }
         }
     }
 
@@ -256,14 +281,7 @@ public class SeedVR2UpscalerExtension : Extension
             "seedvr2-7b-sharp-q4///7B Sharp GGUF Q4 (Acceptable detail, ~12GB)",
         ];
 
-        // Add discovered models (where key == value, meaning user-added files)
-        HashSet<string> staticKeys = new(values.Select(v => v.Before("///")));
-        foreach (var kvp in DiTModelMap.Where(kvp => kvp.Key == kvp.Value && !staticKeys.Contains(kvp.Key)))
-        {
-            string displayName = Path.GetFileNameWithoutExtension(kvp.Key);
-            values.Add($"{kvp.Key}///{displayName} (User Model)");
-        }
-
+        values.AddRange(DiscoveredModels.Select(fileName => $"{fileName}///{Path.GetFileNameWithoutExtension(fileName)} (User Model)"));
         return values;
     }
 
@@ -278,7 +296,7 @@ public class SeedVR2UpscalerExtension : Extension
         return seed < 0 ? seed + NodeSeedCount : seed;
     }
 
-    /// <summary>Resolves a model key to the actual model filename.</summary>
+    /// <summary>Resolves a model key to the actual model filename. For user-added models, the key already is the filename.</summary>
     public static string ResolveModelFilename(string modelKey)
     {
         return DiTModelMap.TryGetValue(modelKey, out string ditModel) ? ditModel : modelKey;
@@ -317,7 +335,16 @@ public class SeedVR2UpscalerExtension : Extension
             ComfyUISelfStartBackend.FoldersToForwardInComfyPath.Add("seedvr2");
         }
 
+        // Only created in the main model root, and only at startup. Any other root is used if it has the directory.
+        string modelDir = GetSeedVR2ModelDirectories().FirstOrDefault();
+        if (modelDir is not null && !Directory.Exists(modelDir))
+        {
+            Directory.CreateDirectory(modelDir);
+            Logs.Info($"SeedVR2: Created model directory at {modelDir}");
+        }
         ScanForDiscoveredModels();
+        Program.ModelRefreshEvent += ScanForDiscoveredModels;
+        Program.ModelPathsChangedEvent += ScanForDiscoveredModels;
 
         // Register installable feature for the SeedVR2 ComfyUI node
         InstallableFeatures.RegisterInstallableFeature(new("SeedVR2 Video Upscaler", "seedvr2_upscaler", "https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler", "numz", "This will install the SeedVR2 Video Upscaler ComfyUI node by numz.\nDo you wish to install?"));
@@ -353,7 +380,7 @@ public class SeedVR2UpscalerExtension : Extension
             "Presets auto-configure Block Swap and Tiled VAE for typical VRAM constraints.\n" +
             "Auto detects your GPU VRAM and selects an appropriate configuration.\n" +
             "Individual models let you choose exactly which model file to use.\n" +
-            "User models can be added to Models/seedvr2/ and will appear automatically.",
+            "User models can be added to Models/seedvr2/ and will appear after a refresh, eg with 'Reload Parameter Values'.",
             "seedvr2-auto",
             GetValues: _ => GetModelDropdownValues(),
             Group: SeedVR2Group,
@@ -666,100 +693,125 @@ public class SeedVR2UpscalerExtension : Extension
         T2IEngine.PostGenerateEvent -= HandleSeedVR2PostGeneration;
         T2IEngine.PostBatchEvent -= HandleSeedVR2PostBatch;
         T2IParamInput.LateSpecialParameterHandlers.Remove(PrepareFileUpscaleInput);
+        Program.ModelRefreshEvent -= ScanForDiscoveredModels;
+        Program.ModelPathsChangedEvent -= ScanForDiscoveredModels;
         PendingColorMatch.Clear();
         PendingSourceExif.Clear();
     }
 
-    /// <summary>Detects available GPU VRAM and returns the best model configuration.</summary>
-	/// <returns>Tuple of (modelKey, blockSwap, tiledVAE) based on detected VRAM.</returns>
-	public static (string ModelKey, int BlockSwap, bool TiledVAE) DetectVRAMAndSelectModel()
-	{
-		try
-		{
-			// The backend may be on another machine, or use a GPU other than the largest one, so prefer what it reports itself
-			double? backendVram = SeedVR2DeviceUtils.GetBackendVramGiB();
-			if (backendVram.HasValue)
-			{
-				Logs.Info($"SeedVR2 Auto: The backend has a GPU with {backendVram.Value:F1} GiB VRAM");
-				return SelectModelByVram(backendVram.Value);
-			}
+    /// <summary>Gets the VRAM of the largest GPU in this machine in GiB, or null if no NVIDIA or AMD GPU can be found. Only detected once, as this has to
+    /// start external programs. If nothing was found, that may be due to a temporary error, so it's tried again after <see cref="LocalVramRetryMs"/>.</summary>
+    private static double? GetLocalVramGiB()
+    {
+        lock (LocalVramLock)
+        {
+            if (Environment.TickCount64 >= LocalVramExpiresAt)
+            {
+                LocalVramGiB = null;
+                try
+                {
+                    LocalVramGiB = DetectLocalVramGiB();
+                }
+                finally
+                {
+                    LocalVramExpiresAt = LocalVramGiB > 0 ? long.MaxValue : Environment.TickCount64 + LocalVramRetryMs;
+                }
+            }
+            return LocalVramGiB;
+        }
+    }
 
-			// Otherwise use what is detected locally, NVIDIA first
-			NvidiaUtil.NvidiaInfo[] gpus = NvidiaUtil.QueryNvidia();
-			if (gpus is not null && gpus.Length > 0)
-			{
-				// Use the GPU with most VRAM
-				NvidiaUtil.NvidiaInfo bestGpu = gpus.OrderByDescending(g => g.TotalMemory.InBytes).First();
-				double vramGiB = bestGpu.TotalMemory.GiB;
+    /// <summary>Detects the value for <see cref="GetLocalVramGiB"/>, NVIDIA first.</summary>
+    private static double? DetectLocalVramGiB()
+    {
+        NvidiaUtil.NvidiaInfo bestGpu = SeedVR2DeviceUtils.GetNvidiaGpus().MaxBy(g => g.TotalMemory.InBytes);
+        if (bestGpu is not null)
+        {
+            Logs.Info($"SeedVR2 Auto: Detected NVIDIA GPU '{bestGpu.GPUName}' with {bestGpu.TotalMemory.GiB:F1} GiB VRAM");
+            return bestGpu.TotalMemory.GiB;
+        }
+        double? amdVram = SeedVR2DeviceUtils.DetectAmdVramGiB();
+        if (amdVram.HasValue)
+        {
+            Logs.Info($"SeedVR2 Auto: Detected AMD GPU with {amdVram.Value:F1} GiB VRAM");
+        }
+        return amdVram;
+    }
 
-				Logs.Info($"SeedVR2 Auto: Detected NVIDIA GPU '{bestGpu.GPUName}' with {vramGiB:F1} GiB VRAM");
-				return SelectModelByVram(vramGiB);
-			}
+    /// <summary>Selects the best model configuration for the available GPU VRAM.</summary>
+    /// <returns>Tuple of (modelKey, blockSwap, tiledVAE) based on detected VRAM.</returns>
+    public static (string ModelKey, int BlockSwap, bool TiledVAE) DetectVRAMAndSelectModel()
+    {
+        try
+        {
+            // The backend may be on another machine, or use a GPU other than the largest one, so prefer what it reports itself
+            double? vramGiB = SeedVR2DeviceUtils.GetBackendVramGiB();
+            if (vramGiB.HasValue)
+            {
+                Logs.Info($"SeedVR2 Auto: The backend has a GPU with {vramGiB.Value:F1} GiB VRAM");
+            }
+            else
+            {
+                vramGiB = GetLocalVramGiB();
+            }
+            if (vramGiB.HasValue)
+            {
+                return SelectModelByVram(vramGiB.Value);
+            }
+            Logs.Warning("SeedVR2 Auto: Could not detect GPU VRAM (no NVIDIA or AMD GPUs found), defaulting to 3B FP8");
+        }
+        catch (Exception ex)
+        {
+            Logs.Warning($"SeedVR2 Auto: Error detecting VRAM: {ex.Message}, defaulting to 3B FP8");
+        }
+        return ("seedvr2-3b-fp8", 16, true);
+    }
 
-			// If no NVIDIA GPUs found, try AMD/ROCm
-			double? amdVram = SeedVR2DeviceUtils.DetectAmdVramGiB();
-			if (amdVram.HasValue)
-			{
-				double vramGiB = amdVram.Value;
-				Logs.Info($"SeedVR2 Auto: Detected AMD GPU with {vramGiB:F1} GiB VRAM");
-				return SelectModelByVram(vramGiB);
-			}
-
-			// If both failed, fall back to default
-			Logs.Warning("SeedVR2 Auto: Could not detect GPU VRAM (no NVIDIA or AMD GPUs found), defaulting to 3B FP8");
-			return ("seedvr2-3b-fp8", 16, true);
-		}
-		catch (Exception ex)
-		{
-			Logs.Warning($"SeedVR2 Auto: Error detecting VRAM: {ex.Message}, defaulting to 3B FP8");
-			return ("seedvr2-3b-fp8", 16, true);
-		}
-	}
-
-	/// <summary>Selects model configuration based on VRAM amount. Shared logic for NVIDIA and AMD.</summary>
-	private static (string ModelKey, int BlockSwap, bool TiledVAE) SelectModelByVram(double vramGiB)
-	{
-		// Cards report slightly less than their advertised size (eg 23.99 GiB on a 24GB card), so compare the nearest whole GiB.
-		double nominalGiB = Math.Round(vramGiB);
-		// Select model based on VRAM thresholds
-		// Note: These are conservative estimates accounting for base model already loaded
-		if (nominalGiB >= 24)
-		{
-			// 24GB+: Can run 7B Sharp FP16 without block swap
-			Logs.Info("SeedVR2 Auto: Selected 7B Sharp FP16 (max quality)");
-			return ("seedvr2-7b-sharp-fp16", 0, false);
-		}
-		else if (nominalGiB >= 20)
-		{
-			// 20-24GB: 7B FP8 with light block swap
-			Logs.Info("SeedVR2 Auto: Selected 7B FP8 with block swap 8");
-			return ("seedvr2-7b-fp8", 8, false);
-		}
-		else if (nominalGiB >= 16)
-		{
-			// 16-20GB: 7B Q4 or 3B FP16 with block swap
-			Logs.Info("SeedVR2 Auto: Selected 7B Q4 with block swap 16");
-			return ("seedvr2-7b-q4", 16, true);
-		}
-		else if (nominalGiB >= 12)
-		{
-			// 12-16GB: 3B FP8 with moderate block swap
-			Logs.Info("SeedVR2 Auto: Selected 3B FP8 with block swap 12");
-			return ("seedvr2-3b-fp8", 12, true);
-		}
-		else if (nominalGiB >= 8)
-		{
-			// 8-12GB: 3B Q4 with heavy block swap
-			Logs.Info("SeedVR2 Auto: Selected 3B Q4 with block swap 20");
-			return ("seedvr2-3b-q4", 20, true);
-		}
-		else
-		{
-			// <8GB: 3B Q4 with maximum block swap, tiled VAE
-			Logs.Warning($"SeedVR2 Auto: Low VRAM ({vramGiB:F1} GiB) - using 3B Q4 with maximum optimization");
-			return ("seedvr2-3b-q4", 28, true);
-		}
-	}
+    /// <summary>Selects model configuration based on VRAM amount. Shared logic for NVIDIA and AMD.</summary>
+    /// <param name="vramGiB">The total VRAM of the GPU in GiB.</param>
+    private static (string ModelKey, int BlockSwap, bool TiledVAE) SelectModelByVram(double vramGiB)
+    {
+        // Cards report slightly less than their advertised size (eg 23.99 GiB on a 24GB card), so compare the nearest whole GiB.
+        double nominalGiB = Math.Round(vramGiB);
+        // Select model based on VRAM thresholds
+        // Note: These are conservative estimates accounting for base model already loaded
+        if (nominalGiB >= 24)
+        {
+            // 24GB+: Can run 7B Sharp FP16 without block swap
+            Logs.Info("SeedVR2 Auto: Selected 7B Sharp FP16 (max quality)");
+            return ("seedvr2-7b-sharp-fp16", 0, false);
+        }
+        else if (nominalGiB >= 20)
+        {
+            // 20-24GB: 7B FP8 with light block swap
+            Logs.Info("SeedVR2 Auto: Selected 7B FP8 with block swap 8");
+            return ("seedvr2-7b-fp8", 8, false);
+        }
+        else if (nominalGiB >= 16)
+        {
+            // 16-20GB: 7B Q4 with block swap
+            Logs.Info("SeedVR2 Auto: Selected 7B Q4 with block swap 16");
+            return ("seedvr2-7b-q4", 16, true);
+        }
+        else if (nominalGiB >= 12)
+        {
+            // 12-16GB: 3B FP8 with moderate block swap
+            Logs.Info("SeedVR2 Auto: Selected 3B FP8 with block swap 12");
+            return ("seedvr2-3b-fp8", 12, true);
+        }
+        else if (nominalGiB >= 8)
+        {
+            // 8-12GB: 3B Q4 with heavy block swap
+            Logs.Info("SeedVR2 Auto: Selected 3B Q4 with block swap 20");
+            return ("seedvr2-3b-q4", 20, true);
+        }
+        else
+        {
+            // <8GB: 3B Q4 with maximum block swap, tiled VAE
+            Logs.Warning($"SeedVR2 Auto: Low VRAM ({vramGiB:F1} GiB) - using 3B Q4 with maximum optimization");
+            return ("seedvr2-3b-q4", 28, true);
+        }
+    }
 
     /// <summary>Returns true if the current generation request is producing video output.</summary>
     private static bool IsSeedVR2VideoGenerationRequest(WorkflowGenerator g)
@@ -840,6 +892,208 @@ public class SeedVR2UpscalerExtension : Extension
         return ((int)Math.Round(g.UserInput.GetImageWidth() * refinerUpscale), (int)Math.Round(g.UserInput.GetImageHeight() * refinerUpscale));
     }
 
+    /// <summary>Settings of the SeedVR2 nodes that every type of upscale has in common, see <see cref="ResolveNodeSettings"/>.</summary>
+    /// <param name="Model">The filename of the DiT model.</param>
+    /// <param name="BlockSwap">The number of transformer blocks to swap to <paramref name="DiTOffloadDevice"/>.</param>
+    /// <param name="TiledVAE">Whether the VAE encodes and decodes in tiles.</param>
+    /// <param name="CacheModel">Whether the models stay loaded between generations.</param>
+    /// <param name="DiTOffloadDevice">The device for the DiT model when it's not in use.</param>
+    /// <param name="VAEOffloadDevice">The device for the VAE when it's not in use.</param>
+    private record class NodeSettings(string Model, int BlockSwap, bool TiledVAE, bool CacheModel, string DiTOffloadDevice, string VAEOffloadDevice);
+
+    /// <summary>Determines the model and its settings from the user's parameters.</summary>
+    /// <param name="g">The relevant workflow generator.</param>
+    /// <param name="label">Prefix for log messages, eg "SeedVR2 Video".</param>
+    /// <param name="defaultBlockSwap">The Block Swap to use if the user chose a specific model (rather than a preset or Auto), but no Block Swap.</param>
+    /// <param name="defaultTiledVAE">Same as <paramref name="defaultBlockSwap"/>, for Tiled VAE.</param>
+    private static NodeSettings ResolveNodeSettings(WorkflowGenerator g, string label, int defaultBlockSwap = 0, bool defaultTiledVAE = false)
+    {
+        // Only file upscales can have no model set, as they don't need the parameter group to be enabled
+        string modelKey = g.UserInput.Get(SeedVR2Model, "").Before("///");
+        if (modelKey == "")
+        {
+            modelKey = "seedvr2-preset-balanced";
+        }
+        int blockSwap = defaultBlockSwap;
+        bool tiledVAE = defaultTiledVAE;
+        if (modelKey == "seedvr2-auto")
+        {
+            (modelKey, blockSwap, tiledVAE) = DetectVRAMAndSelectModel();
+        }
+        else if (QualityPresets.TryGetValue(modelKey, out (string ModelKey, int BlockSwap, bool TiledVAE) preset))
+        {
+            (modelKey, blockSwap, tiledVAE) = preset;
+        }
+        string model = ResolveModelFilename(modelKey);
+        // These parameters are toggleable, so they are only present if the user wants to override the values from above
+        blockSwap = g.UserInput.Get(SeedVR2BlockSwap, blockSwap);
+        tiledVAE = g.UserInput.Get(SeedVR2TiledVAE, tiledVAE);
+        bool is7BModel = Is7BModel(model);
+        int maxBlocks = is7BModel ? 36 : 32;
+        if (blockSwap > maxBlocks)
+        {
+            Logs.Warning($"{label}: Block swap {blockSwap} exceeds max {maxBlocks} for {(is7BModel ? "7B" : "3B")} model, capping");
+            blockSwap = maxBlocks;
+        }
+        bool cacheModel = g.UserInput.Get(SeedVR2CacheModel, false);
+        string ditOffloadDevice = SeedVR2DeviceUtils.ResolveSeedVR2OffloadDevice(g, SeedVR2VAEOffloadDevice, requireNotNone: cacheModel || blockSwap > 0, requireNotNoneReason: "DiT caching / Block Swap", forBlockSwap: blockSwap > 0);
+        string vaeOffloadDevice = SeedVR2DeviceUtils.ResolveSeedVR2OffloadDevice(g, SeedVR2VAEOffloadDevice, requireNotNone: cacheModel, requireNotNoneReason: "VAE caching");
+        Logs.Info($"{label}: Using model={model}, blockSwap={blockSwap}, tiledVAE={tiledVAE}, cacheModel={cacheModel}");
+        return new(model, blockSwap, tiledVAE, cacheModel, ditOffloadDevice, vaeOffloadDevice);
+    }
+
+    /// <summary>Gets the resolution (shortest edge) to upscale to: 'SeedVR2 Resolution' if that is set, otherwise the size of the source times 'SeedVR2 Upscale By'.</summary>
+    /// <param name="g">The relevant workflow generator.</param>
+    /// <param name="getSourceSize">Gets the size of the source. Only called if needed, as it may be slow to determine.</param>
+    private static int GetTargetResolution(WorkflowGenerator g, Func<(int Width, int Height)> getSourceSize)
+    {
+        double upscaleBy = g.UserInput.Get(SeedVR2UpscaleBy, 1.0);
+        if (g.UserInput.TryGet(SeedVR2Resolution, out int resolution) && resolution > 0)
+        {
+            return resolution;
+        }
+        (int width, int height) = getSourceSize();
+        return Math.Min((int)Math.Round(width * upscaleBy), (int)Math.Round(height * upscaleBy));
+    }
+
+    /// <summary>Creates the nodes that load the DiT model and the VAE.</summary>
+    /// <param name="g">The relevant workflow generator.</param>
+    /// <param name="settings">The settings for the nodes.</param>
+    /// <returns>The IDs of the loader nodes.</returns>
+    private static (string DiTLoader, string VAELoader) CreateLoaderNodes(WorkflowGenerator g, NodeSettings settings)
+    {
+        string device = SeedVR2DeviceUtils.GetPrimaryComputeDevice();
+        JObject ditLoaderInputs = new()
+        {
+            ["model"] = settings.Model,
+            ["device"] = device,
+            ["blocks_to_swap"] = settings.BlockSwap,
+            ["swap_io_components"] = settings.BlockSwap > 0,
+            ["offload_device"] = settings.DiTOffloadDevice,
+            ["cache_model"] = settings.CacheModel,
+            ["attention_mode"] = g.UserInput.Get(SeedVR2AttentionMode, "sdpa").Before("///")
+        };
+        // Without caching, the compiled model would be discarded after every run
+        if (settings.CacheModel && g.UserInput.Get(SeedVR2TorchCompile, false))
+        {
+            string compileNode = g.CreateNode("SeedVR2TorchCompileSettings", new JObject()
+            {
+                ["backend"] = "inductor",
+                ["mode"] = "default",
+                ["fullgraph"] = false,
+                ["dynamic"] = false,
+                ["dynamo_cache_size_limit"] = 64,
+                ["dynamo_recompile_limit"] = 128
+            });
+            ditLoaderInputs["torch_compile_args"] = new JArray() { compileNode, 0 };
+        }
+        string ditLoader = g.CreateNode("SeedVR2LoadDiTModel", ditLoaderInputs);
+        JObject vaeLoaderInputs = new()
+        {
+            ["model"] = "ema_vae_fp16.safetensors",
+            ["device"] = device,
+            ["encode_tiled"] = settings.TiledVAE,
+            ["decode_tiled"] = settings.TiledVAE,
+            ["offload_device"] = settings.VAEOffloadDevice,
+            ["cache_model"] = settings.CacheModel
+        };
+        if (settings.TiledVAE)
+        {
+            vaeLoaderInputs["encode_tile_size"] = 1024;
+            vaeLoaderInputs["encode_tile_overlap"] = 128;
+            vaeLoaderInputs["decode_tile_size"] = 1024;
+            vaeLoaderInputs["decode_tile_overlap"] = 128;
+        }
+        string vaeLoader = g.CreateNode("SeedVR2LoadVAEModel", vaeLoaderInputs);
+        return (ditLoader, vaeLoader);
+    }
+
+    /// <summary>Creates all nodes needed to upscale an image or video that is already loaded.</summary>
+    /// <param name="g">The relevant workflow generator.</param>
+    /// <param name="settings">The settings for the nodes.</param>
+    /// <param name="source">The node output with the image, or the frames of the video.</param>
+    /// <param name="resolution">The target resolution (shortest edge).</param>
+    /// <param name="isVideo">Whether the source is a video. If so, the video parameters apply, and the ones for 2-Step Mode don't.</param>
+    /// <param name="useTiledNode">Whether to use the tiled SeedVR2ImageUpscaler node, from <see cref="ShouldUseSeedVR2ImageUpscalerNode"/>. Not supported for videos.</param>
+    /// <returns>The ID of the node that outputs the result.</returns>
+    private static string CreateUpscaleNodes(WorkflowGenerator g, NodeSettings settings, JArray source, int resolution, bool isVideo, bool useTiledNode = false)
+    {
+        // Unload all other models first (eg the base model), so that SeedVR2 has enough VRAM for its own
+        if (g.Features.Contains("kjnodes"))
+        {
+            string vramCleanupNode = g.CreateNode("VRAM_Debug", new JObject()
+            {
+                ["empty_cache"] = true,
+                ["gc_collect"] = true,
+                ["unload_all_models"] = true,
+                ["image_pass"] = source
+            });
+            source = new JArray() { vramCleanupNode, 1 }; // Output 1 is image_pass
+        }
+        (string ditLoader, string vaeLoader) = CreateLoaderNodes(g, settings);
+        long seed = GetNodeSeed(g);
+        if (!isVideo)
+        {
+            bool twoStepMode = g.UserInput.Get(SeedVR2TwoStepMode, false);
+            double preDownscale = g.UserInput.Get(SeedVR2PreDownscale, 0.5);
+            if (twoStepMode)
+            {
+                string downscaleNode = g.CreateNode("ImageScaleBy", new JObject()
+                {
+                    ["image"] = source,
+                    ["upscale_method"] = "lanczos",
+                    ["scale_by"] = preDownscale
+                });
+                source = new JArray() { downscaleNode, 0 };
+            }
+        }
+        if (useTiledNode)
+        {
+            // The tiled node fails if it gets more than one image. ComfyUI runs a node once per entry if the input is a list,
+            // so split the batch into a list of single images, then merge the results back into one batch (4096 is the most this node allows).
+            bool isBatch = g.UserInput.Get(T2IParamTypes.BatchSize, 1) > 1;
+            if (isBatch)
+            {
+                string splitNode = g.CreateNode("RebatchImages", new JObject()
+                {
+                    ["images"] = source,
+                    ["batch_size"] = 1
+                });
+                source = new JArray() { splitNode, 0 };
+            }
+            string tiledNode = SeedVR2ImageUpscaler.CreateNode(g, source, ditLoader, vaeLoader, seed, resolution, settings.VAEOffloadDevice);
+            if (!isBatch)
+            {
+                return tiledNode;
+            }
+            return g.CreateNode("RebatchImages", new JObject()
+            {
+                ["images"] = new JArray() { tiledNode, 0 },
+                ["batch_size"] = 4096
+            });
+        }
+        return g.CreateNode("SeedVR2VideoUpscaler", new JObject()
+        {
+            ["image"] = source,
+            ["dit"] = new JArray() { ditLoader, 0 },
+            ["vae"] = new JArray() { vaeLoader, 0 },
+            ["seed"] = seed,
+            ["resolution"] = resolution,
+            ["max_resolution"] = 0, // No limit
+            // The images of an image batch are unrelated, so unlike the frames of a video, they are processed one by one
+            ["batch_size"] = isVideo ? g.UserInput.Get(SeedVR2VideoBatchSize, 33) : 1,
+            ["uniform_batch_size"] = isVideo && g.UserInput.Get(SeedVR2UniformBatchSize, true),
+            ["temporal_overlap"] = isVideo ? g.UserInput.Get(SeedVR2TemporalOverlap, 3) : 0,
+            ["prepend_frames"] = 0,
+            ["color_correction"] = g.UserInput.Get(SeedVR2ColorCorrection, "none"),
+            ["input_noise_scale"] = g.UserInput.Get(SeedVR2InputNoiseScale, 0.0),
+            ["latent_noise_scale"] = g.UserInput.Get(SeedVR2LatentNoiseScale, 0.0),
+            // Where to keep the frames between processing phases. For videos that is always system RAM, as all of them together can take up a lot of VRAM.
+            ["offload_device"] = isVideo ? "cpu" : settings.VAEOffloadDevice,
+            ["enable_debug"] = false
+        });
+    }
+
     /// <summary>Generates the SeedVR2 workflow nodes for image upscaling only.</summary>
     /// <remarks>
     /// Runs at priority 6: after VAEDecode (1) and Segmentation/FaceRefine (5), before SaveImage (10).
@@ -861,7 +1115,7 @@ public class SeedVR2UpscalerExtension : Extension
         }
 
         // Only activate if the group toggle is enabled
-        if (!g.UserInput.TryGet(SeedVR2Model, out string modelChoice))
+        if (!g.UserInput.TryGet(SeedVR2Model, out _))
         {
             return;
         }
@@ -884,228 +1138,23 @@ public class SeedVR2UpscalerExtension : Extension
             return;
         }
 
-        // Determine model variant and settings from selection
-        string modelKey = modelChoice.Before("///");
-        int blockSwap;
-        bool tiledVAE;
-        bool isPresetOrAuto = false;
+        NodeSettings settings = ResolveNodeSettings(g, "SeedVR2");
+        (int width, int height) = GetCurrentMediaSize(g);
+        int resolution = GetTargetResolution(g, () => (width, height));
+        Logs.Info($"SeedVR2: Upscaling {width}x{height} image to resolution {resolution}");
 
-        if (modelKey == "seedvr2-auto")
-        {
-            // Auto mode: detect VRAM and select best configuration
-            (modelKey, blockSwap, tiledVAE) = DetectVRAMAndSelectModel();
-            isPresetOrAuto = true;
-        }
-        else if (QualityPresets.TryGetValue(modelKey, out var preset))
-        {
-            // Quality preset: use predefined configuration
-            modelKey = preset.ModelKey;
-            blockSwap = preset.BlockSwap;
-            tiledVAE = preset.TiledVAE;
-            isPresetOrAuto = true;
-            Logs.Info($"SeedVR2: Using preset with model={modelKey}, blockSwap={blockSwap}, tiledVAE={tiledVAE}");
-        }
-        else
-        {
-            // Manual selection: use user's parameter values
-            blockSwap = g.UserInput.Get(SeedVR2BlockSwap, 0);
-            tiledVAE = g.UserInput.Get(SeedVR2TiledVAE, false);
-        }
-
-        // Allow user to override preset settings if they explicitly set the parameters
-        if (isPresetOrAuto)
-        {
-            // Only override if user explicitly enabled the parameter (Toggleable parameters)
-            if (g.UserInput.TryGet(SeedVR2BlockSwap, out int userBlockSwap))
-            {
-                blockSwap = userBlockSwap;
-            }
-            if (g.UserInput.TryGet(SeedVR2TiledVAE, out bool userTiledVAE))
-            {
-                tiledVAE = userTiledVAE;
-            }
-        }
-
-        // Get the actual model filename
-        string ditModel = ResolveModelFilename(modelKey);
-
-        // Calculate target resolution based on upscale factor
-        double seedvrUpscaleBy = g.UserInput.Get(SeedVR2UpscaleBy, 1.0);
-        (int baseWidth, int baseHeight) = GetCurrentMediaSize(g);
-        // Check if user specified a direct resolution target
-        int resolution;
-        bool directResolutionMode = g.UserInput.TryGet(SeedVR2Resolution, out int userResolution) && userResolution > 0;
-        if (directResolutionMode)
-        {
-            resolution = userResolution;
-        }
-        else
-        {
-            int targetWidth = (int)Math.Round(baseWidth * seedvrUpscaleBy);
-            int targetHeight = (int)Math.Round(baseHeight * seedvrUpscaleBy);
-            // SeedVR2 uses the shortest edge as the resolution target
-            resolution = Math.Min(targetWidth, targetHeight);
-        }
-
-        // Get other optional parameters
+        bool useTiledNode = ShouldUseSeedVR2ImageUpscalerNode(g);
         string colorCorrection = g.UserInput.Get(SeedVR2ColorCorrection, "none");
-        bool twoStepMode = g.UserInput.Get(SeedVR2TwoStepMode, false);
-        double preDownscale = g.UserInput.Get(SeedVR2PreDownscale, 0.5);
-        double latentNoiseScale = g.UserInput.Get(SeedVR2LatentNoiseScale, 0.0);
-        bool cacheModel = g.UserInput.Get(SeedVR2CacheModel, false);
-        string attentionMode = g.UserInput.Get(SeedVR2AttentionMode, "sdpa").Before("///");
-        bool ditNeedsOffload = cacheModel || blockSwap > 0;
-        string ditOffloadDevice = SeedVR2DeviceUtils.ResolveSeedVR2OffloadDevice(g, SeedVR2VAEOffloadDevice, requireNotNone: ditNeedsOffload, requireNotNoneReason: "DiT caching / Block Swap", forBlockSwap: blockSwap > 0);
-        string vaeOffloadDevice = SeedVR2DeviceUtils.ResolveSeedVR2OffloadDevice(g, SeedVR2VAEOffloadDevice, requireNotNone: cacheModel, requireNotNoneReason: "VAE caching");
-
-        // Determine if using 3B or 7B model and cap block swap accordingly
-        bool is7BModel = Is7BModel(ditModel);
-        int maxBlocks = is7BModel ? 36 : 32;
-        if (blockSwap > maxBlocks)
+        if (useTiledNode && colorCorrection != "none")
         {
-            Logs.Warning($"SeedVR2: Block swap {blockSwap} exceeds max {maxBlocks} for {(is7BModel ? "7B" : "3B")} model, capping");
-            blockSwap = maxBlocks;
+            // No global color-harmonization pass is possible here: the pre-upscale image only exists
+            // inside ComfyUI (it was never decoded into C#), so there's no source reference to match
+            // against. Per-tile correction stays disabled regardless (see SeedVR2ImageUpscaler.CreateNode)
+            // to avoid tile-seam smearing; see color-stitching.md.
+            Logs.Info($"SeedVR2: Tiled image upscaler ignores color correction '{colorCorrection}' for in-generation upscales - no source image reference is available in this workflow.");
         }
-
-        string modeInfo = twoStepMode ? $" [2-Step: downscale {preDownscale}x first]" : "";
-        string configInfo = $"model={ditModel}, upscale={seedvrUpscaleBy:0.###}, blockSwap={blockSwap}, tiledVAE={tiledVAE}";
-        Logs.Info($"SeedVR2: Upscaling {baseWidth}x{baseHeight} -> resolution={resolution}{modeInfo} ({configInfo})");
-
-        // Create SeedVR2LoadDiTModel node
-        JObject ditLoaderInputs = new JObject()
-        {
-            ["model"] = ditModel,
-            ["device"] = SeedVR2DeviceUtils.GetPrimaryComputeDevice(),
-            ["blocks_to_swap"] = blockSwap,
-            ["swap_io_components"] = blockSwap > 0,  // Also swap I/O components if using block swap
-            ["offload_device"] = ditOffloadDevice,
-            ["cache_model"] = cacheModel,
-            ["attention_mode"] = attentionMode
-        };
-        if (cacheModel && g.UserInput.Get(SeedVR2TorchCompile, false))
-        {
-            string compileNode = g.CreateNode("SeedVR2TorchCompileSettings", new JObject()
-            {
-                ["backend"] = "inductor",
-                ["mode"] = "default",
-                ["fullgraph"] = false,
-                ["dynamic"] = false,
-                ["dynamo_cache_size_limit"] = 64,
-                ["dynamo_recompile_limit"] = 128
-            });
-            ditLoaderInputs["torch_compile_args"] = new JArray() { compileNode, 0 };
-        }
-
-        // Add VRAM cleanup node to unload main generation model before SeedVR2
-        // This frees up VRAM from the Flux model so SeedVR2 has enough room
-        if (g.Features.Contains("kjnodes"))
-        {
-            string vramCleanupNode = g.CreateNode("VRAM_Debug", new JObject()
-            {
-                ["empty_cache"] = true,
-                ["gc_collect"] = true,
-                ["unload_all_models"] = true,
-                ["image_pass"] = g.CurrentMedia.Path  // Pass through the image to maintain workflow connection
-            });
-            // Update CurrentMedia to use the passthrough from VRAM_Debug
-            g.CurrentMedia = g.CurrentMedia.WithPath([vramCleanupNode, 1]);  // output index 1 is image_pass
-        }
-
-        string ditLoaderNode = g.CreateNode("SeedVR2LoadDiTModel", ditLoaderInputs);
-
-        // Create SeedVR2LoadVAEModel node with optional tiling
-        JObject vaeLoaderInputs = new JObject()
-        {
-            ["model"] = "ema_vae_fp16.safetensors",
-            ["device"] = SeedVR2DeviceUtils.GetPrimaryComputeDevice(),
-            ["encode_tiled"] = tiledVAE,
-            ["decode_tiled"] = tiledVAE,
-            ["offload_device"] = vaeOffloadDevice,
-            ["cache_model"] = cacheModel
-        };
-        if (tiledVAE)
-        {
-            vaeLoaderInputs["encode_tile_size"] = 1024;
-            vaeLoaderInputs["encode_tile_overlap"] = 128;
-            vaeLoaderInputs["decode_tile_size"] = 1024;
-            vaeLoaderInputs["decode_tile_overlap"] = 128;
-        }
-        string vaeLoaderNode = g.CreateNode("SeedVR2LoadVAEModel", vaeLoaderInputs);
-
-        // Get seed from user input
-        long seed = GetNodeSeed(g);
-
-        // 2-Step Mode: Downscale the image first before feeding to SeedVR2
-        JArray imageInputForUpscaler = g.CurrentMedia.Path;
-        if (twoStepMode)
-        {
-            string downscaleNode = g.CreateNode("ImageScaleBy", new JObject()
-            {
-                ["image"] = g.CurrentMedia.Path,
-                ["upscale_method"] = "lanczos",
-                ["scale_by"] = preDownscale
-            });
-            imageInputForUpscaler = new JArray() { downscaleNode, 0 };
-        }
-
-        string upscalerNode;
-        if (ShouldUseSeedVR2ImageUpscalerNode(g))
-        {
-            if (colorCorrection != "none")
-            {
-                // No global color-harmonization pass is possible here: the pre-upscale image only exists
-                // inside ComfyUI (it was never decoded into C#), so there's no source reference to match
-                // against. Per-tile correction stays disabled regardless (see SeedVR2ImageUpscaler.CreateNode)
-                // to avoid tile-seam smearing; see color-stitching.md.
-                Logs.Info($"SeedVR2: Tiled image upscaler ignores color correction '{colorCorrection}' for in-generation upscales - no source image reference is available in this workflow.");
-            }
-            // The tiled node fails if it gets more than one image. ComfyUI runs a node once per entry if the input is a list,
-            // so split the batch into a list of single images, then merge the results back into one batch (4096 is the most this node allows).
-            bool isBatch = g.UserInput.Get(T2IParamTypes.BatchSize, 1) > 1;
-            if (isBatch)
-            {
-                string splitNode = g.CreateNode("RebatchImages", new JObject()
-                {
-                    ["images"] = imageInputForUpscaler,
-                    ["batch_size"] = 1
-                });
-                imageInputForUpscaler = new JArray() { splitNode, 0 };
-            }
-            upscalerNode = SeedVR2ImageUpscaler.CreateNode(g, imageInputForUpscaler, ditLoaderNode, vaeLoaderNode, seed, resolution, vaeOffloadDevice);
-            if (isBatch)
-            {
-                upscalerNode = g.CreateNode("RebatchImages", new JObject()
-                {
-                    ["images"] = new JArray() { upscalerNode, 0 },
-                    ["batch_size"] = 4096
-                });
-            }
-        }
-        else
-        {
-            JObject upscalerInputs = new JObject()
-            {
-                ["image"] = imageInputForUpscaler,
-                ["dit"] = new JArray() { ditLoaderNode, 0 },
-                ["vae"] = new JArray() { vaeLoaderNode, 0 },
-                ["seed"] = seed,
-                ["resolution"] = resolution,
-                ["max_resolution"] = 0,
-                ["batch_size"] = 1,
-                ["uniform_batch_size"] = false,
-                ["temporal_overlap"] = 0,
-                ["prepend_frames"] = 0,
-                ["color_correction"] = colorCorrection,
-                ["input_noise_scale"] = g.UserInput.Get(SeedVR2InputNoiseScale, 0.0),
-                ["latent_noise_scale"] = g.UserInput.Get(SeedVR2LatentNoiseScale, 0.0),
-                ["offload_device"] = vaeOffloadDevice,
-                ["enable_debug"] = false
-            };
-            upscalerNode = g.CreateNode("SeedVR2VideoUpscaler", upscalerInputs);
-        }
-
-        // Update final image output to point to upscaler output
-        g.CurrentMedia = GetUpscaledMedia(g.CurrentMedia, upscalerNode, resolution, baseWidth, baseHeight);
+        string upscalerNode = CreateUpscaleNodes(g, settings, g.CurrentMedia.Path, resolution, isVideo: false, useTiledNode);
+        g.CurrentMedia = GetUpscaledMedia(g.CurrentMedia, upscalerNode, resolution, width, height);
 
         // Mark that the pre-video upscale ran so priority 15 can skip
         if (IsSeedVR2VideoGenerationRequest(g))
@@ -1345,6 +1394,22 @@ public class SeedVR2UpscalerExtension : Extension
         }
     }
 
+    /// <summary>Throws an error for the user if the backend can't upscale existing files.</summary>
+    /// <param name="g">The relevant workflow generator.</param>
+    /// <param name="label">Prefix for the error message, eg "SeedVR2 Image File".</param>
+    private static void RequireFileUpscaleSupport(WorkflowGenerator g, string label)
+    {
+        if (!g.Features.Contains("seedvr2_upscaler"))
+        {
+            throw new SwarmUserErrorException($"{label} upscaling requires SeedVR2 nodes. Please install the ComfyUI-SeedVR2_VideoUpscaler custom node.");
+        }
+        // The file is always embedded as base64: ComfyUI's own loader nodes are limited to its input/ directory, and a remote ComfyUI can't read files from this machine at all.
+        if (!g.Features.Contains("comfy_loadimage_b64") || WorkflowGenerator.RestrictCustomNodes)
+        {
+            throw new SwarmUserErrorException($"{label} upscaling requires SwarmUI's ComfyUI backend nodes (comfy_loadimage_b64) and cannot run with restricted custom nodes.");
+        }
+    }
+
     /// <summary>Generates SeedVR2 workflow for upscaling existing image files.</summary>
     /// <remarks>
     /// Runs at priority -20, before all of core's steps. When SeedVR2ImageFile is set, creates a complete
@@ -1361,18 +1426,7 @@ public class SeedVR2UpscalerExtension : Extension
         string sourceDesc = sourceImage.SourceFilePath is null ? "data URL image" : $"'{sourceImage.SourceFilePath}'";
         Logs.Info($"SeedVR2 Image File Mode: Processing {sourceDesc}");
 
-        // Verify feature is available
-        if (!g.Features.Contains("seedvr2_upscaler"))
-        {
-            throw new SwarmUserErrorException("SeedVR2 Image File upscaling requires SeedVR2 nodes. Please install the ComfyUI-SeedVR2_VideoUpscaler custom node.");
-        }
-
-        // The image is always embedded as base64 (see below) rather than referencing a host file path,
-        // so this backend feature (and unrestricted custom nodes) is required.
-        if (!g.Features.Contains("comfy_loadimage_b64") || WorkflowGenerator.RestrictCustomNodes)
-        {
-            throw new SwarmUserErrorException("SeedVR2 Image File upscaling requires SwarmUI's ComfyUI backend nodes (comfy_loadimage_b64) and cannot run with restricted custom nodes.");
-        }
+        RequireFileUpscaleSupport(g, "SeedVR2 Image File");
 
         // Get image dimensions to calculate upscaled resolution
         int origWidth = 0, origHeight = 0;
@@ -1390,220 +1444,26 @@ public class SeedVR2UpscalerExtension : Extension
             Logs.Warning($"SeedVR2 Image File: Could not read image dimensions: {ex.Message}");
         }
 
-        // Determine model variant and settings from SeedVR2Model parameter
-        string modelChoice = g.UserInput.Get(SeedVR2Model, "seedvr2-preset-balanced");
-        string modelKey = modelChoice.Before("///");
-        if (string.IsNullOrEmpty(modelKey))
-        {
-            modelKey = "seedvr2-preset-balanced";
-        }
+        NodeSettings settings = ResolveNodeSettings(g, "SeedVR2 Image File");
+        // If the size is unknown, presume a common one
+        int resolution = GetTargetResolution(g, () => origWidth > 0 && origHeight > 0 ? (origWidth, origHeight) : (1024, 1024));
+        bool useTiledNode = ShouldUseSeedVR2ImageUpscalerNode(g);
 
-        int blockSwap;
-        bool tiledVAE;
-        bool isPresetOrAuto = false;
-
-        if (modelKey == "seedvr2-auto")
-        {
-            (modelKey, blockSwap, tiledVAE) = DetectVRAMAndSelectModel();
-            isPresetOrAuto = true;
-        }
-        else if (QualityPresets.TryGetValue(modelKey, out var preset))
-        {
-            modelKey = preset.ModelKey;
-            blockSwap = preset.BlockSwap;
-            tiledVAE = preset.TiledVAE;
-            isPresetOrAuto = true;
-        }
-        else
-        {
-            blockSwap = g.UserInput.Get(SeedVR2BlockSwap, 0);
-            tiledVAE = g.UserInput.Get(SeedVR2TiledVAE, false);
-        }
-
-        // Allow user overrides
-        if (isPresetOrAuto)
-        {
-            if (g.UserInput.TryGet(SeedVR2BlockSwap, out int userBlockSwap))
-            {
-                blockSwap = userBlockSwap;
-            }
-            if (g.UserInput.TryGet(SeedVR2TiledVAE, out bool userTiledVAE))
-            {
-                tiledVAE = userTiledVAE;
-            }
-        }
-
-        // Get actual model filename
-        string ditModel = ResolveModelFilename(modelKey);
-
-        // Calculate target resolution based on upscale factor or direct resolution setting
-        double seedvrUpscaleBy = g.UserInput.Get(SeedVR2UpscaleBy, 1.0);
-        int resolution;
-        // Check if user specified a direct resolution target
-        bool directResolutionMode = g.UserInput.TryGet(SeedVR2Resolution, out int userResolution) && userResolution > 0;
-        if (directResolutionMode)
-        {
-            resolution = userResolution;
-        }
-        else if (origWidth > 0 && origHeight > 0)
-        {
-            int targetWidth = (int)Math.Round(origWidth * seedvrUpscaleBy);
-            int targetHeight = (int)Math.Round(origHeight * seedvrUpscaleBy);
-            resolution = Math.Min(targetWidth, targetHeight);
-        }
-        else
-        {
-            // Fallback if we couldn't read dimensions
-            resolution = (int)(1024 * seedvrUpscaleBy);
-        }
-
-        // Get other parameters
-        string colorCorrection = g.UserInput.Get(SeedVR2ColorCorrection, "none");
-        double latentNoiseScale = g.UserInput.Get(SeedVR2LatentNoiseScale, 0.0);
-        bool cacheModel = g.UserInput.Get(SeedVR2CacheModel, false);
-        bool twoStepMode = g.UserInput.Get(SeedVR2TwoStepMode, false);
-        double preDownscale = g.UserInput.Get(SeedVR2PreDownscale, 0.5);
-        string attentionMode = g.UserInput.Get(SeedVR2AttentionMode, "sdpa").Before("///");
-        bool ditNeedsOffload = cacheModel || blockSwap > 0;
-        string ditOffloadDevice = SeedVR2DeviceUtils.ResolveSeedVR2OffloadDevice(g, SeedVR2VAEOffloadDevice, requireNotNone: ditNeedsOffload, requireNotNoneReason: "DiT caching / Block Swap", forBlockSwap: blockSwap > 0);
-        string vaeOffloadDevice = SeedVR2DeviceUtils.ResolveSeedVR2OffloadDevice(g, SeedVR2VAEOffloadDevice, requireNotNone: cacheModel, requireNotNoneReason: "VAE caching");
-
-        // Cap block swap for model type
-        bool is7BModel = Is7BModel(ditModel);
-        int maxBlocks = is7BModel ? 36 : 32;
-        if (blockSwap > maxBlocks)
-        {
-            blockSwap = maxBlocks;
-        }
-
-        Logs.Info($"SeedVR2 Image File: model={ditModel}, blockSwap={blockSwap}, upscaleBy={seedvrUpscaleBy}, resolution={resolution}");
-
-        // === Create workflow nodes ===
-
-        // 1. Load the image - embedded as base64 via SwarmUI's LoadImage helper (SwarmLoadImageB64), as ComfyUI's
-        //    own LoadImage is sandboxed to its input/ directory, and a remote ComfyUI can't read host files at all.
         WGNodeData loadedImage = g.LoadImage(sourceImage, "${seedvr2_source_image}", false, width: origWidth, height: origHeight);
+        string upscalerNode = CreateUpscaleNodes(g, settings, loadedImage.Path, resolution, isVideo: false, useTiledNode);
 
-        // 2. Add VRAM cleanup node to unload any existing models before SeedVR2
-        // This frees up VRAM so SeedVR2 has enough room to load its models
-        JArray loadedImageOutput = loadedImage.Path;
-        if (g.Features.Contains("kjnodes"))
-        {
-            string vramCleanupNode = g.CreateNode("VRAM_Debug", new JObject()
-            {
-                ["empty_cache"] = true,
-                ["gc_collect"] = true,
-                ["unload_all_models"] = true,
-                ["image_pass"] = loadedImageOutput
-            });
-            loadedImageOutput = new JArray() { vramCleanupNode, 1 };  // output index 1 is image_pass
-        }
-
-        // 3. SeedVR2LoadDiTModel - load the upscaler model
-        JObject ditLoaderInputs = new JObject()
-        {
-            ["model"] = ditModel,
-            ["device"] = SeedVR2DeviceUtils.GetPrimaryComputeDevice(),
-            ["blocks_to_swap"] = blockSwap,
-            ["swap_io_components"] = blockSwap > 0,
-            ["offload_device"] = ditOffloadDevice,
-            ["cache_model"] = cacheModel,
-            ["attention_mode"] = attentionMode
-        };
-        if (cacheModel && g.UserInput.Get(SeedVR2TorchCompile, false))
-        {
-            string compileNode = g.CreateNode("SeedVR2TorchCompileSettings", new JObject()
-            {
-                ["backend"] = "inductor",
-                ["mode"] = "default",
-                ["fullgraph"] = false,
-                ["dynamic"] = false,
-                ["dynamo_cache_size_limit"] = 64,
-                ["dynamo_recompile_limit"] = 128
-            });
-            ditLoaderInputs["torch_compile_args"] = new JArray() { compileNode, 0 };
-        }
-        string ditLoaderNode = g.CreateNode("SeedVR2LoadDiTModel", ditLoaderInputs);
-
-        // 4. SeedVR2LoadVAEModel - load VAE with optional tiling
-        JObject vaeLoaderInputs = new JObject()
-        {
-            ["model"] = "ema_vae_fp16.safetensors",
-            ["device"] = SeedVR2DeviceUtils.GetPrimaryComputeDevice(),
-            ["encode_tiled"] = tiledVAE,
-            ["decode_tiled"] = tiledVAE,
-            ["offload_device"] = vaeOffloadDevice,
-            ["cache_model"] = cacheModel
-        };
-        if (tiledVAE)
-        {
-            vaeLoaderInputs["encode_tile_size"] = 1024;
-            vaeLoaderInputs["encode_tile_overlap"] = 128;
-            vaeLoaderInputs["decode_tile_size"] = 1024;
-            vaeLoaderInputs["decode_tile_overlap"] = 128;
-        }
-        string vaeLoaderNode = g.CreateNode("SeedVR2LoadVAEModel", vaeLoaderInputs);
-
-        // 5. Get seed from user input
-        long seed = GetNodeSeed(g);
-
-        // 6. Optional 2-Step Mode: Downscale the image first
-        JArray imageInputForUpscaler = loadedImageOutput;
-        if (twoStepMode)
-        {
-            string downscaleNode = g.CreateNode("ImageScaleBy", new JObject()
-            {
-                ["image"] = imageInputForUpscaler,
-                ["upscale_method"] = "lanczos",
-                ["scale_by"] = preDownscale
-            });
-            imageInputForUpscaler = new JArray() { downscaleNode, 0 };
-        }
-
-        // 6. Upscale the image (optional image node when subgroup is enabled, otherwise SeedVR2VideoUpscaler fallback)
-        bool usingImageUpscalerNode = ShouldUseSeedVR2ImageUpscalerNode(g);
-        string upscalerNode;
-        if (usingImageUpscalerNode)
-        {
-            upscalerNode = SeedVR2ImageUpscaler.CreateNode(g, imageInputForUpscaler, ditLoaderNode, vaeLoaderNode, seed, resolution, vaeOffloadDevice);
-        }
-        else
-        {
-            JObject upscalerInputs = new JObject()
-            {
-                ["image"] = imageInputForUpscaler,
-                ["dit"] = new JArray() { ditLoaderNode, 0 },
-                ["vae"] = new JArray() { vaeLoaderNode, 0 },
-                ["seed"] = seed,
-                ["resolution"] = resolution,
-                ["max_resolution"] = 0,
-                ["batch_size"] = 1,  // Single image
-                ["uniform_batch_size"] = false,
-                ["temporal_overlap"] = 0,
-                ["prepend_frames"] = 0,
-                ["color_correction"] = colorCorrection,
-                ["input_noise_scale"] = g.UserInput.Get(SeedVR2InputNoiseScale, 0.0),
-                ["latent_noise_scale"] = g.UserInput.Get(SeedVR2LatentNoiseScale, 0.0),
-                ["offload_device"] = vaeOffloadDevice,
-                ["enable_debug"] = false
-            };
-            upscalerNode = g.CreateNode("SeedVR2VideoUpscaler", upscalerInputs);
-        }
-
-        // 7. Set CurrentMedia. LoadImage calls anything in an animation-capable format (eg webp) a video, but this is a still image.
+        // LoadImage calls anything in an animation-capable format (eg webp) a video, but this is a still image.
         g.CurrentMedia = GetUpscaledMedia(loadedImage, upscalerNode, resolution, origWidth, origHeight);
         g.CurrentMedia.DataType = WGNodeData.DT_IMAGE;
 
-        // 8. Source EXIF is captured in PrepareFileUpscaleInput, as the server that saves the output isn't always the one that builds the workflow.
         PruneStalePending(PendingColorMatch, "ColorMatch");
-        string pendingKey = GetPendingKey(g.UserInput);
-
-        // 8b. Stash the source image's global CIELAB statistics so the tiled upscaler's output can be
+        // Stash the source image's global CIELAB statistics so the tiled upscaler's output can be
         // re-harmonized once, globally, in HandleSeedVR2PostGeneration. The tiled node's own per-tile
         // correction is disabled (see SeedVR2ImageUpscaler.CreateNode) because grading each tile against
         // only its own local crop makes neighboring tiles disagree and smear at the seam - see color-stitching.md.
-        if (usingImageUpscalerNode && colorCorrection != "none")
+        if (useTiledNode && g.UserInput.Get(SeedVR2ColorCorrection, "none") != "none")
         {
+            string pendingKey = GetPendingKey(g.UserInput);
             if (pendingKey is null)
             {
                 Logs.Debug("SeedVR2 ColorMatch: No user session available, skipping global color harmonization.");
@@ -1623,13 +1483,13 @@ public class SeedVR2UpscalerExtension : Extension
             }
         }
 
-        // 9. Save here rather than leaving it to core's final save step, as all of core's steps are skipped ("9" is that save's reserved ID)
+        // Save here rather than leaving it to core's final save step, as all of core's steps are skipped ("9" is that save's reserved ID)
         g.CurrentMedia.SaveOutput(g.CurrentVae, null, "9");
 
         // Mark workflow as complete - skip all other generation steps
         g.SkipFurtherSteps = true;
 
-        Logs.Info($"SeedVR2 Image File: Complete workflow created - loading {sourceDesc}, upscaling {seedvrUpscaleBy}x to resolution {resolution}");
+        Logs.Info($"SeedVR2 Image File: Complete workflow created - loading {sourceDesc}, upscaling to resolution {resolution}");
     }
 
     /// <summary>Generates SeedVR2 workflow for upscaling existing video files.</summary>
@@ -1649,113 +1509,14 @@ public class SeedVR2UpscalerExtension : Extension
         string sourceDesc = sourceVideo.SourceFilePath is null ? "data URL video" : $"'{sourceVideo.SourceFilePath}'";
         Logs.Info($"SeedVR2 Video File Mode: Processing video {sourceDesc}");
 
-        // Verify feature is available
-        if (!g.Features.Contains("seedvr2_upscaler"))
-        {
-            throw new SwarmUserErrorException("SeedVR2 Video File upscaling requires SeedVR2 nodes. Please install the ComfyUI-SeedVR2_VideoUpscaler custom node.");
-        }
+        RequireFileUpscaleSupport(g, "SeedVR2 Video File");
 
-        // The video is always embedded as base64 (see below) rather than referencing a host file path,
-        // so this backend feature (and unrestricted custom nodes) is required.
-        if (!g.Features.Contains("comfy_loadimage_b64") || WorkflowGenerator.RestrictCustomNodes)
-        {
-            throw new SwarmUserErrorException("SeedVR2 Video File upscaling requires SwarmUI's ComfyUI backend nodes (comfy_loadimage_b64) and cannot run with restricted custom nodes.");
-        }
+        // A specific model gets conservative defaults here, as videos can need a lot of VRAM
+        NodeSettings settings = ResolveNodeSettings(g, "SeedVR2 Video File", defaultBlockSwap: 32, defaultTiledVAE: true);
+        int resolution = GetTargetResolution(g, () => sourceAnimation?.GetResolution() ?? GetVideoResolution(sourceVideo)
+            ?? throw new SwarmUserErrorException("SeedVR2 Video File: Could not read the video's dimensions (this needs a working ffmpeg install). Set 'SeedVR2 Resolution' to choose the output size directly."));
 
-        // Get video parameters
-        int videoBatchSize = g.UserInput.Get(SeedVR2VideoBatchSize, 33);
-        int temporalOverlap = g.UserInput.Get(SeedVR2TemporalOverlap, 3);
-        bool uniformBatchSize = g.UserInput.Get(SeedVR2UniformBatchSize, true);
-
-        Logs.Info($"SeedVR2 Video File: batch_size={videoBatchSize}, temporal_overlap={temporalOverlap}, uniform_batch={uniformBatchSize}");
-
-        // Determine model variant and settings from SeedVR2Model parameter
-        string modelChoice = g.UserInput.Get(SeedVR2Model, "seedvr2-preset-balanced");
-        string modelKey = modelChoice.Before("///");
-        if (string.IsNullOrEmpty(modelKey))
-        {
-            modelKey = "seedvr2-preset-balanced";  // Default to balanced preset for video file mode
-        }
-
-        int blockSwap;
-        bool tiledVAE;
-        bool isPresetOrAuto = false;
-
-        if (modelKey == "seedvr2-auto")
-        {
-            (modelKey, blockSwap, tiledVAE) = DetectVRAMAndSelectModel();
-            isPresetOrAuto = true;
-        }
-        else if (QualityPresets.TryGetValue(modelKey, out var preset))
-        {
-            modelKey = preset.ModelKey;
-            blockSwap = preset.BlockSwap;
-            tiledVAE = preset.TiledVAE;
-            isPresetOrAuto = true;
-        }
-        else
-        {
-            blockSwap = g.UserInput.Get(SeedVR2BlockSwap, 32);  // Default to 32 for video
-            tiledVAE = g.UserInput.Get(SeedVR2TiledVAE, true);  // Default to tiled for video
-        }
-
-        // Allow user overrides
-        if (isPresetOrAuto)
-        {
-            if (g.UserInput.TryGet(SeedVR2BlockSwap, out int userBlockSwap))
-            {
-                blockSwap = userBlockSwap;
-            }
-            if (g.UserInput.TryGet(SeedVR2TiledVAE, out bool userTiledVAE))
-            {
-                tiledVAE = userTiledVAE;
-            }
-        }
-
-        string ditModel = ResolveModelFilename(modelKey);
-
-        // Calculate target resolution based on upscale factor or direct resolution setting
-        double seedvrUpscaleBy = g.UserInput.Get(SeedVR2UpscaleBy, 1.0);
-        // Check if user specified a direct resolution target
-        int resolution;
-        if (g.UserInput.TryGet(SeedVR2Resolution, out int userResolution) && userResolution > 0)
-        {
-            resolution = userResolution;
-        }
-        else
-        {
-            (int origWidth, int origHeight) = sourceAnimation?.GetResolution() ?? GetVideoResolution(sourceVideo)
-                ?? throw new SwarmUserErrorException("SeedVR2 Video File: Could not read the video's dimensions (this needs a working ffmpeg install). Set 'SeedVR2 Resolution' to choose the output size directly.");
-            Logs.Info($"SeedVR2 Video File: Source dimensions {origWidth}x{origHeight}");
-            int targetWidth = (int)Math.Round(origWidth * seedvrUpscaleBy);
-            int targetHeight = (int)Math.Round(origHeight * seedvrUpscaleBy);
-            // SeedVR2 uses the shortest edge as the resolution target
-            resolution = Math.Min(targetWidth, targetHeight);
-        }
-
-        // Get other parameters
-        string colorCorrection = g.UserInput.Get(SeedVR2ColorCorrection, "none");
-        double latentNoiseScale = g.UserInput.Get(SeedVR2LatentNoiseScale, 0.0);
-        bool cacheModel = g.UserInput.Get(SeedVR2CacheModel, false);
-        string attentionMode = g.UserInput.Get(SeedVR2AttentionMode, "sdpa").Before("///");
-        bool ditNeedsOffload = cacheModel || blockSwap > 0;
-        string ditOffloadDevice = SeedVR2DeviceUtils.ResolveSeedVR2OffloadDevice(g, SeedVR2VAEOffloadDevice, requireNotNone: ditNeedsOffload, requireNotNoneReason: "DiT caching / Block Swap", forBlockSwap: blockSwap > 0);
-        string vaeOffloadDevice = SeedVR2DeviceUtils.ResolveSeedVR2OffloadDevice(g, SeedVR2VAEOffloadDevice, requireNotNone: cacheModel, requireNotNoneReason: "VAE caching");
-
-        // Cap block swap for model type
-        bool is7BModel = Is7BModel(ditModel);
-        int maxBlocks = is7BModel ? 36 : 32;
-        if (blockSwap > maxBlocks)
-        {
-            blockSwap = maxBlocks;
-        }
-
-        Logs.Info($"SeedVR2 Video File: model={ditModel}, blockSwap={blockSwap}, upscaleBy={seedvrUpscaleBy}, resolution={resolution}, colorCorrection={colorCorrection}");
-
-        // === Create workflow nodes ===
-
-        // 1. Load the video - embedded as base64 via SwarmUI's helpers, as ComfyUI's own LoadVideo is sandboxed to its
-        //    input/ directory, and a remote ComfyUI can't read host files at all. The result tracks the source's fps and audio.
+        // The result tracks the source's fps and audio
         WGNodeData videoData;
         if (sourceAnimation is not null)
         {
@@ -1771,100 +1532,17 @@ public class SeedVR2UpscalerExtension : Extension
         {
             videoData = g.LoadVideo((VideoFile)sourceVideo, "${seedvr2_source_video}", false);
         }
-        JArray loadedVideoFrames = videoData.Path;
+        string upscalerNode = CreateUpscaleNodes(g, settings, videoData.Path, resolution, isVideo: true);
 
-        // 2. Add VRAM cleanup node to unload any existing models before SeedVR2
-        // This frees up VRAM so SeedVR2 has enough room to load its models
-        if (g.Features.Contains("kjnodes"))
-        {
-            string vramCleanupNode = g.CreateNode("VRAM_Debug", new JObject()
-            {
-                ["empty_cache"] = true,
-                ["gc_collect"] = true,
-                ["unload_all_models"] = true,
-                ["image_pass"] = loadedVideoFrames
-            });
-            loadedVideoFrames = new JArray() { vramCleanupNode, 1 };  // output index 1 is image_pass
-        }
-
-        // 3. SeedVR2LoadDiTModel - load the upscaler model
-        JObject ditLoaderInputs = new JObject()
-        {
-            ["model"] = ditModel,
-            ["device"] = SeedVR2DeviceUtils.GetPrimaryComputeDevice(),
-            ["blocks_to_swap"] = blockSwap,
-            ["swap_io_components"] = blockSwap > 0,
-            ["offload_device"] = ditOffloadDevice,
-            ["cache_model"] = cacheModel,
-            ["attention_mode"] = attentionMode
-        };
-        if (cacheModel && g.UserInput.Get(SeedVR2TorchCompile, false))
-        {
-            string compileNode = g.CreateNode("SeedVR2TorchCompileSettings", new JObject()
-            {
-                ["backend"] = "inductor",
-                ["mode"] = "default",
-                ["fullgraph"] = false,
-                ["dynamic"] = false,
-                ["dynamo_cache_size_limit"] = 64,
-                ["dynamo_recompile_limit"] = 128
-            });
-            ditLoaderInputs["torch_compile_args"] = new JArray() { compileNode, 0 };
-        }
-        string ditLoaderNode = g.CreateNode("SeedVR2LoadDiTModel", ditLoaderInputs);
-
-        // 4. SeedVR2LoadVAEModel - load VAE with optional tiling
-        JObject vaeLoaderInputs = new JObject()
-        {
-            ["model"] = "ema_vae_fp16.safetensors",
-            ["device"] = SeedVR2DeviceUtils.GetPrimaryComputeDevice(),
-            ["encode_tiled"] = tiledVAE,
-            ["decode_tiled"] = tiledVAE,
-            ["offload_device"] = vaeOffloadDevice,
-            ["cache_model"] = cacheModel
-        };
-        if (tiledVAE)
-        {
-            vaeLoaderInputs["encode_tile_size"] = 1024;
-            vaeLoaderInputs["encode_tile_overlap"] = 128;
-            vaeLoaderInputs["decode_tile_size"] = 1024;
-            vaeLoaderInputs["decode_tile_overlap"] = 128;
-        }
-        string vaeLoaderNode = g.CreateNode("SeedVR2LoadVAEModel", vaeLoaderInputs);
-
-        // 5. Get seed from user input
-        long seed = GetNodeSeed(g);
-
-        // 6. SeedVR2VideoUpscaler - upscale the video frames
-        JObject upscalerInputs = new JObject()
-        {
-            ["image"] = loadedVideoFrames,  // frames output (via VRAM cleanup if available)
-            ["dit"] = new JArray() { ditLoaderNode, 0 },
-            ["vae"] = new JArray() { vaeLoaderNode, 0 },
-            ["seed"] = seed,
-            ["resolution"] = resolution,
-            ["max_resolution"] = 0,  // No limit
-            ["batch_size"] = videoBatchSize,
-            ["uniform_batch_size"] = uniformBatchSize,
-            ["temporal_overlap"] = temporalOverlap,
-            ["prepend_frames"] = 0,
-            ["color_correction"] = colorCorrection,
-            ["input_noise_scale"] = g.UserInput.Get(SeedVR2InputNoiseScale, 0.0),
-            ["latent_noise_scale"] = latentNoiseScale,
-            ["offload_device"] = "cpu",
-            ["enable_debug"] = false
-        };
-        string upscalerNode = g.CreateNode("SeedVR2VideoUpscaler", upscalerInputs);
-
-        // 7. Save here rather than leaving it to core's final save step, as all of core's steps are skipped ("9" is that save's reserved ID).
-        //    SaveOutput applies the user's Video Format, and the fps and audio that are tracked in the media data.
+        // Save here rather than leaving it to core's final save step, as all of core's steps are skipped ("9" is that save's reserved ID).
+        // SaveOutput applies the user's Video Format, and the fps and audio that are tracked in the media data.
         g.CurrentMedia = videoData.WithPath([upscalerNode, 0]);
         g.CurrentMedia.SaveOutput(g.CurrentVae, null, "9");
 
         // Mark workflow as complete - skip all other generation steps
         g.SkipFurtherSteps = true;
 
-        Logs.Info($"SeedVR2 Video File: Complete workflow created - loading {sourceDesc}, upscaling {seedvrUpscaleBy}x to resolution {resolution}");
+        Logs.Info($"SeedVR2 Video File: Complete workflow created - loading {sourceDesc}, upscaling to resolution {resolution}");
     }
 
     /// <summary>Generates SeedVR2 workflow for upscaling video generation output.</summary>
@@ -1882,7 +1560,7 @@ public class SeedVR2UpscalerExtension : Extension
         }
 
         // Only activate if the SeedVR2 group toggle is enabled
-        if (!g.UserInput.TryGet(SeedVR2Model, out string modelChoice))
+        if (!g.UserInput.TryGet(SeedVR2Model, out _))
         {
             return;
         }
@@ -1914,176 +1592,14 @@ public class SeedVR2UpscalerExtension : Extension
             return;
         }
 
-        // Determine model variant and settings from selection
-        string modelKey = modelChoice.Before("///");
-        int blockSwap;
-        bool tiledVAE;
-        bool isPresetOrAuto = false;
-
-        if (modelKey == "seedvr2-auto")
-        {
-            (modelKey, blockSwap, tiledVAE) = DetectVRAMAndSelectModel();
-            isPresetOrAuto = true;
-        }
-        else if (QualityPresets.TryGetValue(modelKey, out var preset))
-        {
-            modelKey = preset.ModelKey;
-            blockSwap = preset.BlockSwap;
-            tiledVAE = preset.TiledVAE;
-            isPresetOrAuto = true;
-            Logs.Info($"SeedVR2 Video: Using preset with model={modelKey}, blockSwap={blockSwap}, tiledVAE={tiledVAE}");
-        }
-        else
-        {
-            blockSwap = g.UserInput.Get(SeedVR2BlockSwap, 0);
-            tiledVAE = g.UserInput.Get(SeedVR2TiledVAE, false);
-        }
-
-        // Allow user to override preset settings
-        if (isPresetOrAuto)
-        {
-            if (g.UserInput.TryGet(SeedVR2BlockSwap, out int userBlockSwap))
-            {
-                blockSwap = userBlockSwap;
-            }
-            if (g.UserInput.TryGet(SeedVR2TiledVAE, out bool userTiledVAE))
-            {
-                tiledVAE = userTiledVAE;
-            }
-        }
-
-        // Get the actual model filename
-        string ditModel = ResolveModelFilename(modelKey);
-
-        // Calculate target resolution based on upscale factor
-        double seedvrUpscaleBy = g.UserInput.Get(SeedVR2UpscaleBy, 1.0);
-        (int baseWidth, int baseHeight) = GetCurrentMediaSize(g);
-        // Check if user specified a direct resolution target
-        int resolution;
-        if (g.UserInput.TryGet(SeedVR2Resolution, out int userResolution) && userResolution > 0)
-        {
-            resolution = userResolution;
-        }
-        else
-        {
-            int targetWidth = (int)Math.Round(baseWidth * seedvrUpscaleBy);
-            int targetHeight = (int)Math.Round(baseHeight * seedvrUpscaleBy);
-            resolution = Math.Min(targetWidth, targetHeight);
-        }
-
-        // Get video-specific parameters
-        int temporalOverlap = g.UserInput.Get(SeedVR2TemporalOverlap, 3);
-        bool uniformBatchSize = g.UserInput.Get(SeedVR2UniformBatchSize, true);
-
-        // Get other parameters
-        string colorCorrection = g.UserInput.Get(SeedVR2ColorCorrection, "none");
-        double latentNoiseScale = g.UserInput.Get(SeedVR2LatentNoiseScale, 0.0);
-        bool cacheModel = g.UserInput.Get(SeedVR2CacheModel, false);
-        string attentionMode = g.UserInput.Get(SeedVR2AttentionMode, "sdpa").Before("///");
-        bool ditNeedsOffload = cacheModel || blockSwap > 0;
-        string ditOffloadDevice = SeedVR2DeviceUtils.ResolveSeedVR2OffloadDevice(g, SeedVR2VAEOffloadDevice, requireNotNone: ditNeedsOffload, requireNotNoneReason: "DiT caching / Block Swap", forBlockSwap: blockSwap > 0);
-        string vaeOffloadDevice = SeedVR2DeviceUtils.ResolveSeedVR2OffloadDevice(g, SeedVR2VAEOffloadDevice, requireNotNone: cacheModel, requireNotNoneReason: "VAE caching");
-
-        // Cap block swap for model type
-        bool is7BModel = Is7BModel(ditModel);
-        int maxBlocks = is7BModel ? 36 : 32;
-        if (blockSwap > maxBlocks)
-        {
-            Logs.Warning($"SeedVR2 Video: Block swap {blockSwap} exceeds max {maxBlocks} for {(is7BModel ? "7B" : "3B")} model, capping");
-            blockSwap = maxBlocks;
-        }
-
-        int videoBatchSize = g.UserInput.Get(SeedVR2VideoBatchSize, 33);
-        Logs.Info($"SeedVR2 Video: Upscaling video frames to resolution {resolution} (model={ditModel}, batch_size={videoBatchSize}, temporal_overlap={temporalOverlap})");
-
-        // Add VRAM cleanup node to unload main generation model before SeedVR2
-        JArray imageInputForUpscaler = g.CurrentMedia.Path;
-        if (g.Features.Contains("kjnodes"))
-        {
-            string vramCleanupNode = g.CreateNode("VRAM_Debug", new JObject()
-            {
-                ["empty_cache"] = true,
-                ["gc_collect"] = true,
-                ["unload_all_models"] = true,
-                ["image_pass"] = imageInputForUpscaler
-            });
-            imageInputForUpscaler = new JArray() { vramCleanupNode, 1 };
-        }
-
-        // Create SeedVR2LoadDiTModel node
-        JObject ditLoaderInputs = new JObject()
-        {
-            ["model"] = ditModel,
-            ["device"] = SeedVR2DeviceUtils.GetPrimaryComputeDevice(),
-            ["blocks_to_swap"] = blockSwap,
-            ["swap_io_components"] = blockSwap > 0,
-            ["offload_device"] = ditOffloadDevice,
-            ["cache_model"] = cacheModel,
-            ["attention_mode"] = attentionMode
-        };
-        if (cacheModel && g.UserInput.Get(SeedVR2TorchCompile, false))
-        {
-            string compileNode = g.CreateNode("SeedVR2TorchCompileSettings", new JObject()
-            {
-                ["backend"] = "inductor",
-                ["mode"] = "default",
-                ["fullgraph"] = false,
-                ["dynamic"] = false,
-                ["dynamo_cache_size_limit"] = 64,
-                ["dynamo_recompile_limit"] = 128
-            });
-            ditLoaderInputs["torch_compile_args"] = new JArray() { compileNode, 0 };
-        }
-        string ditLoaderNode = g.CreateNode("SeedVR2LoadDiTModel", ditLoaderInputs);
-
-        // Create SeedVR2LoadVAEModel node
-        JObject vaeLoaderInputs = new JObject()
-        {
-            ["model"] = "ema_vae_fp16.safetensors",
-            ["device"] = SeedVR2DeviceUtils.GetPrimaryComputeDevice(),
-            ["encode_tiled"] = tiledVAE,
-            ["decode_tiled"] = tiledVAE,
-            ["offload_device"] = vaeOffloadDevice,
-            ["cache_model"] = cacheModel
-        };
-        if (tiledVAE)
-        {
-            vaeLoaderInputs["encode_tile_size"] = 1024;
-            vaeLoaderInputs["encode_tile_overlap"] = 128;
-            vaeLoaderInputs["decode_tile_size"] = 1024;
-            vaeLoaderInputs["decode_tile_overlap"] = 128;
-        }
-        string vaeLoaderNode = g.CreateNode("SeedVR2LoadVAEModel", vaeLoaderInputs);
-
-        // Get seed from user input
-        long seed = GetNodeSeed(g);
-
-        // Create SeedVR2VideoUpscaler node
-        JObject upscalerInputs = new JObject()
-        {
-            ["image"] = imageInputForUpscaler,
-            ["dit"] = new JArray() { ditLoaderNode, 0 },
-            ["vae"] = new JArray() { vaeLoaderNode, 0 },
-            ["seed"] = seed,
-            ["resolution"] = resolution,
-            ["max_resolution"] = 0,  // No limit for video
-            ["batch_size"] = videoBatchSize,
-            ["uniform_batch_size"] = uniformBatchSize,
-            ["temporal_overlap"] = temporalOverlap,
-            ["prepend_frames"] = 0,
-            ["color_correction"] = colorCorrection,
-            ["input_noise_scale"] = g.UserInput.Get(SeedVR2InputNoiseScale, 0.0),
-            ["latent_noise_scale"] = latentNoiseScale,
-            ["offload_device"] = "cpu",
-            ["enable_debug"] = false
-        };
-
-        string upscalerNode = g.CreateNode("SeedVR2VideoUpscaler", upscalerInputs);
+        NodeSettings settings = ResolveNodeSettings(g, "SeedVR2 Video");
+        (int width, int height) = GetCurrentMediaSize(g);
+        int resolution = GetTargetResolution(g, () => (width, height));
+        Logs.Info($"SeedVR2 Video: Upscaling {width}x{height} video to resolution {resolution}");
 
         // Core saves CurrentMedia as the final output at priority 100
-        g.CurrentMedia = GetUpscaledMedia(g.CurrentMedia, upscalerNode, resolution, baseWidth, baseHeight);
-
-        Logs.Info($"SeedVR2 Video: Video upscaling workflow complete");
+        string upscalerNode = CreateUpscaleNodes(g, settings, g.CurrentMedia.Path, resolution, isVideo: true);
+        g.CurrentMedia = GetUpscaledMedia(g.CurrentMedia, upscalerNode, resolution, width, height);
     }
 
     /// <summary>Key the frontend uses in 'extra_metadata' to supply the metadata of a source that isn't saved to file, as those have none embedded.</summary>
