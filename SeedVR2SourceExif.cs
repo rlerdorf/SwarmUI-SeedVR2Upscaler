@@ -18,6 +18,8 @@ public static class SeedVR2SourceExif
     [
         ExifTag.Orientation, ExifTag.PixelXDimension, ExifTag.PixelYDimension, ExifTag.ImageWidth, ExifTag.ImageLength,
         ExifTag.JPEGInterchangeFormat, ExifTag.JPEGInterchangeFormatLength,
+        // Positions and densities in source pixels, which the upscale and the applied orientation change
+        ExifTag.SubjectArea, ExifTag.SubjectLocation, ExifTag.FocalPlaneXResolution, ExifTag.FocalPlaneYResolution, ExifTag.FocalPlaneResolutionUnit,
         // How the pixels are stored
         ExifTag.BitsPerSample, ExifTag.SamplesPerPixel, ExifTag.Compression, ExifTag.PhotometricInterpretation, ExifTag.PlanarConfiguration,
         ExifTag.YCbCrSubsampling, ExifTag.YCbCrPositioning, ExifTag.RowsPerStrip, ExifTag.StripOffsets, ExifTag.StripByteCounts,
@@ -54,8 +56,9 @@ public static class SeedVR2SourceExif
     /// <param name="tag">The tag to check.</param>
     private static bool IsPrivate(ExifTag tag)
     {
-        // Tags that Magick has no name for (it returns their number) are included because there is no telling what they contain, eg 'Photographer' from EXIF 3.0.
-        return tag.Ifd == ExifIfds.Gps || IdentifyingTags.Contains(tag) || char.IsAsciiDigit(tag.ToString()[0]);
+        // Tags that Magick has no name for are included because there is no telling what they contain, eg 'Photographer' from EXIF 3.0.
+        // It returns their number as the name, other than for 0xFFFF, which it calls 'Unknown'.
+        return tag.Ifd == ExifIfds.Gps || IdentifyingTags.Contains(tag) || char.IsAsciiDigit(tag.ToString()[0]) || (ushort)tag == (ushort)ExifTagValue.Unknown;
     }
 
     /// <summary>Gets the tags of a source image that should be copied to its upscale.</summary>
