@@ -105,6 +105,9 @@ public class SeedVR2UpscalerExtension : Extension
     /// <summary>Registered parameter for which pipeline stage SeedVR2 upscaling runs at in multi-stage (T2I→I2V) workflows.</summary>
     public static T2IRegisteredParam<string> SeedVR2UpscaleStage;
 
+    /// <summary>Registered parameter for which EXIF tags of an existing image are copied to its upscale.</summary>
+    public static T2IRegisteredParam<string> SeedVR2SourceExifMode;
+
     /// <summary>Parameter group for SeedVR2 settings.</summary>
     public static T2IParamGroup SeedVR2Group;
 
@@ -152,6 +155,9 @@ public class SeedVR2UpscalerExtension : Extension
     /// <summary>How long a <see cref="PendingColorMatch"/> or <see cref="PendingSourceExif"/> entry stays valid before being
     /// treated as abandoned (eg a request that errored before its PostBatchEvent fired), in milliseconds.</summary>
     private const long PendingEntryTimeoutMs = 30 * 60 * 1000;
+
+    /// <summary>How long <see cref="WaitForSavedFile"/> waits for core to write an output to disk, in milliseconds.</summary>
+    private const long SavedFileTimeoutMs = 5000;
 
     /// <summary>Tracks workflow generators where the pre-video image upscale (priority 6) actually ran, so priority 15 can skip.</summary>
     private static readonly ConditionalWeakTable<WorkflowGenerator, object> PreVideoUpscaleRan = new();
@@ -568,6 +574,27 @@ public class SeedVR2UpscalerExtension : Extension
             FeatureFlag: "seedvr2_upscaler",
             Group: SeedVR2Group,
             OrderPriority: 13.5
+        ));
+
+        SeedVR2SourceExifMode = T2IParamTypes.Register<string>(new(
+            "SeedVR2 Source EXIF",
+            "Which EXIF tags (camera, exposure, date, ...) to copy from the source when upscaling an existing image.\n" +
+            "'All' copies everything that still applies to the upscaled image, including GPS position and serial numbers.\n" +
+            "'No Private Data' leaves out GPS data, and tags that can identify a person or device: names, copyright, serial numbers, unique IDs, " +
+            "and maker notes. Descriptions and keywords are kept.\n" +
+            "'None' copies nothing.\n" +
+            "Only outputs in JPG format can have these tags.",
+            "all",
+            IgnoreIf: "all",
+            GetValues: _ => [
+                "all///All (Default)",
+                "no_private///No Private Data (GPS, names, serial numbers)",
+                "none///None"
+            ],
+            IsAdvanced: true,
+            FeatureFlag: "seedvr2_upscaler",
+            Group: SeedVR2Group,
+            OrderPriority: 14
         ));
 
         // Image-specific parameters (used by SeedVR2 image upscaler nodes)
@@ -1278,7 +1305,8 @@ public class SeedVR2UpscalerExtension : Extension
         }
     }
 
-    /// <summary>Stores the EXIF profile of a source image in <see cref="PendingSourceExif"/>, for <see cref="HandleSeedVR2PostBatch"/> to write into the saved output.</summary>
+    /// <summary>Stores the EXIF tags of a source image that <see cref="SeedVR2SourceExifMode"/> allows in <see cref="PendingSourceExif"/>,
+    /// for <see cref="HandleSeedVR2PostBatch"/> to write into the saved output.</summary>
     /// <remarks>Called from <see cref="PrepareFileUpscaleInput"/> rather than the workflow step, because with a remote SwarmUI backend the workflow
     /// is built on the remote server, while the output is saved by this one. Kept in a static map (not ExtraMeta) so it stays out of the metadata.</remarks>
     /// <param name="input">The user input of the request.</param>
@@ -1287,6 +1315,11 @@ public class SeedVR2UpscalerExtension : Extension
     private static void CaptureSourceExif(T2IParamInput input, ImageFile sourceImage, string label)
     {
         PruneStalePending(PendingSourceExif, "EXIF");
+        string mode = input.Get(SeedVR2SourceExifMode, "all");
+        if (mode == "none")
+        {
+            return;
+        }
         string pendingKey = GetPendingKey(input);
         if (pendingKey is null)
         {
@@ -1295,13 +1328,15 @@ public class SeedVR2UpscalerExtension : Extension
         }
         try
         {
+            // This is a copy, so it can be modified without affecting the shared image.
             IExifProfile sourceExif = sourceImage.ToMagick.GetExifProfile();
-            if (sourceExif is null || sourceExif.Values.Count == 0)
+            byte[] exifBytes = sourceExif is null ? null : SeedVR2SourceExif.Filter(sourceExif, keepPrivate: mode == "all");
+            if (exifBytes is null)
             {
-                Logs.Info($"SeedVR2 EXIF: No EXIF data found in the source of {label}");
+                Logs.Info($"SeedVR2 EXIF: No EXIF data to copy found in the source of {label}");
                 return;
             }
-            PendingSourceExif[pendingKey] = (sourceExif.ToByteArray(), Environment.TickCount64 + PendingEntryTimeoutMs);
+            PendingSourceExif[pendingKey] = (exifBytes, Environment.TickCount64 + PendingEntryTimeoutMs);
             Logs.Info($"SeedVR2 EXIF: Captured {sourceExif.Values.Count} tags from the source of {label} (request {pendingKey})");
         }
         catch (Exception ex)
@@ -2290,64 +2325,97 @@ public class SeedVR2UpscalerExtension : Extension
             {
                 return false;
             }
-            // Small delay to ensure file is fully written
-            await Task.Delay(100);
-            ApplySourceExifToFile(entry.Key, exifBytes);
+            await ApplySourceExifToFile(entry.Key, savedData, exifBytes);
             return true;
         }));
         int matched = results.Count(r => r);
         Logs.Info($"SeedVR2 EXIF: Processed {matched} saved file(s) for {images.Length} output(s)");
     }
 
-    /// <summary>Applies source EXIF metadata to a saved image file, preserving SwarmUI's UserComment.</summary>
+    /// <summary>Applies source EXIF metadata to a saved JPEG file, preserving the image data and SwarmUI's own metadata. Does nothing for other formats.</summary>
     /// <param name="filePath">The path to the saved image file.</param>
-    /// <param name="sourceExifBytes">The serialized source EXIF profile to apply.</param>
-    private static void ApplySourceExifToFile(string filePath, byte[] sourceExifBytes)
+    /// <param name="savedData">The data that core saves to that path.</param>
+    /// <param name="exifBytes">The serialized source EXIF profile to apply.</param>
+    private static async Task ApplySourceExifToFile(string filePath, byte[] savedData, byte[] exifBytes)
     {
         try
         {
-            if (!System.IO.File.Exists(filePath))
-            {
-                Logs.Debug($"SeedVR2 EXIF: File does not exist: {filePath}");
-                return;
-            }
-
-            // Only apply EXIF to JPEG/TIFF files (PNG uses different metadata)
             string ext = System.IO.Path.GetExtension(filePath).ToLowerInvariant();
-            if (ext != ".jpg" && ext != ".jpeg" && ext != ".tif" && ext != ".tiff")
+            if (ext != ".jpg" && ext != ".jpeg")
             {
-                Logs.Debug($"SeedVR2 EXIF: Skipping non-EXIF format: {ext}");
+                Logs.Debug($"SeedVR2 EXIF: Skipping unsupported format: {ext}");
                 return;
             }
-
-            // Load image, modify EXIF, save back
-            byte[] imageBytes = System.IO.File.ReadAllBytes(filePath);
-            using MagickImage image = new(imageBytes);
-
-            // Preserve SwarmUI's UserComment (contains generation metadata). Copied as raw bytes so its
-            // character-code header and byte order survive unchanged.
-            byte[] userComment = image.GetExifProfile()?.GetValue(ExifTag.UserComment)?.Value;
-
-            ExifProfile merged = new(sourceExifBytes);
-            int cameraTagCount = merged.Values.Count;
-
-            // Restore UserComment with SwarmUI metadata
-            if (userComment is not null && userComment.Length > 0)
+            // Core tracks the data of a file before it starts to write it.
+            if (!await WaitForSavedFile(filePath, savedData.Length))
             {
-                merged.SetValue(ExifTag.UserComment, userComment);
+                Logs.Warning($"SeedVR2 EXIF: {filePath} was not saved within {SavedFileTimeoutMs / 1000} seconds, skipping EXIF preservation.");
+                return;
             }
-
-            image.SetProfile(merged);
-
-            // Re-encodes in the format it was read as. For JPEG, Magick carries over the quality it
-            // estimated from the file, so the re-save roughly matches the original compression level.
-            image.Write(filePath);
-
-            Logs.Info($"SeedVR2 EXIF: Applied {cameraTagCount} camera EXIF tags to {System.IO.Path.GetFileName(filePath)}");
+            byte[] newData = SeedVR2SourceExif.AddToJpeg(savedData, exifBytes);
+            if (newData is null)
+            {
+                Logs.Warning($"SeedVR2 EXIF: No room for source EXIF tags in {filePath} next to its generation metadata.");
+                return;
+            }
+            await ReplaceFile(filePath, newData);
+            Logs.Info($"SeedVR2 EXIF: Applied source EXIF tags to {System.IO.Path.GetFileName(filePath)}");
         }
         catch (Exception ex)
         {
             Logs.Warning($"SeedVR2 EXIF: Failed to apply source EXIF to {filePath}: {ex.Message}");
+        }
+    }
+
+    /// <summary>Waits until a file exists and is fully written.</summary>
+    /// <param name="filePath">The path of the file.</param>
+    /// <param name="length">The size of the complete file.</param>
+    /// <returns>True once the file is complete, or false if that didn't happen within <see cref="SavedFileTimeoutMs"/>.</returns>
+    private static async Task<bool> WaitForSavedFile(string filePath, long length)
+    {
+        long deadline = Environment.TickCount64 + SavedFileTimeoutMs;
+        while (true)
+        {
+            FileInfo info = new(filePath);
+            if (info.Exists && info.Length == length)
+            {
+                return true;
+            }
+            if (Environment.TickCount64 >= deadline)
+            {
+                return false;
+            }
+            await Task.Delay(50);
+        }
+    }
+
+    /// <summary>Replaces the content of an existing file in a single step, so there is never a partially written file at its path.</summary>
+    /// <param name="filePath">The path of the file.</param>
+    /// <param name="data">The new content.</param>
+    private static async Task ReplaceFile(string filePath, byte[] data)
+    {
+        string tempPath = $"{filePath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            System.IO.File.WriteAllBytes(tempPath, data);
+            for (int attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    // Unlike File.Move, this fails if the user has deleted the file in the meantime.
+                    System.IO.File.Replace(tempPath, filePath, null);
+                    return;
+                }
+                catch (IOException) when (attempt < 20 && System.IO.File.Exists(filePath))
+                {
+                    // On Windows, a file can't be replaced while it is open, and core reads new files right away to create a preview.
+                    await Task.Delay(100);
+                }
+            }
+        }
+        finally
+        {
+            System.IO.File.Delete(tempPath);
         }
     }
 }

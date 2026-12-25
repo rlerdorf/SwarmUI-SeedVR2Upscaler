@@ -72,7 +72,7 @@ addInstallButton('seedvrupscaler', 'seedvr2_image_upscaler', 'seedvr2_image_upsc
                 'seedvrvaeoffloaddevice', 'seedvrvideobatchsize', 'seedvrtemporaloverlap', 'seedvruniformbatchsize',
                 'seedvrimagetilesize', 'seedvrimagemaskblur', 'seedvrimagetileoverlap',
                 'seedvrimagetileupscaleresolution', 'seedvrimagetilingstrategy', 'seedvrimageantialiasingstrength',
-                'seedvrimageblendingmethod',
+                'seedvrimageblendingmethod', 'seedvrsourceexif',
             ];
 
             for (let paramId of seedvr2Params) {
