@@ -116,6 +116,10 @@ You can choose from presets (which auto-configure Block Swap and Tiled VAE) or s
 | 7B Sharp FP8 Mixed | Good detail | ~20GB | FP8 with last block in FP16 |
 | 7B Sharp GGUF Q4 | Acceptable detail | ~12GB | GGUF 4-bit quantized |
 
+### User Models
+
+Other SeedVR2 models (`.safetensors` or `.gguf`) can be placed in `Models/seedvr2/`, or in the `seedvr2` folder of any other model root you have configured. They are listed as "User Model" after a model refresh, for example with **Quick Tools → Reload Parameter Values**. The filename has to contain `7b` if it is a 7B model.
+
 ## Parameters
 
 ### Basic Parameters

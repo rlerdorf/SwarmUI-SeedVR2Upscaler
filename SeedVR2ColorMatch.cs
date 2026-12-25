@@ -17,6 +17,27 @@ public static class SeedVR2ColorMatch
     /// <param name="BStd">Blue-yellow chroma standard deviation.</param>
     public readonly record struct LabStats(double LMean, double LStd, double AMean, double AStd, double BMean, double BStd);
 
+    /// <summary>Sums of the CIELAB channel values, and of their squares, over a part of an image.</summary>
+    /// <param name="L">Sum of lightness.</param>
+    /// <param name="A">Sum of green-red chroma.</param>
+    /// <param name="B">Sum of blue-yellow chroma.</param>
+    /// <param name="L2">Sum of squared lightness.</param>
+    /// <param name="A2">Sum of squared green-red chroma.</param>
+    /// <param name="B2">Sum of squared blue-yellow chroma.</param>
+    private readonly record struct LabSums(double L, double A, double B, double L2, double A2, double B2);
+
+    /// <summary>Where the values of a pixel are within an image's pixel data.</summary>
+    /// <param name="Stride">Number of values per pixel.</param>
+    /// <param name="Red">Offset of the red channel.</param>
+    /// <param name="Green">Offset of the green channel.</param>
+    /// <param name="Blue">Offset of the blue channel.</param>
+    /// <param name="Alpha">Offset of the alpha channel, or -1 if the image has none.</param>
+    private readonly record struct PixelLayout(int Stride, int Red, int Green, int Blue, int Alpha);
+
+    /// <summary>Number of rows that one parallel work item processes. This is fixed, not derived from the number of CPU cores: the order in
+    /// which floating-point values are added affects the sum, and the same image must give the same statistics everywhere.</summary>
+    private const int RowsPerChunk = 16;
+
     /// <summary>D65 white point X component.</summary>
     private const double WhiteX = 0.95047;
 
@@ -172,12 +193,27 @@ public static class SeedVR2ColorMatch
         }
     }
 
-    /// <summary>Gets the offset of a channel within each pixel, or -1 if the image has no such channel.</summary>
+    /// <summary>Gets the pixel layout of an image that has red, green and blue channels.</summary>
     /// <param name="pixels">The image's pixel collection.</param>
-    /// <param name="channel">The channel to find.</param>
-    private static int ChannelOffset(IPixelCollection<ushort> pixels, PixelChannel channel)
+    private static PixelLayout GetLayout(IPixelCollection<ushort> pixels)
     {
-        return pixels.GetChannelIndex(channel) is { } index ? (int)index : -1;
+        int offset(PixelChannel channel) => pixels.GetChannelIndex(channel) is { } index ? (int)index : -1;
+        return new((int)pixels.Channels, offset(PixelChannel.Red), offset(PixelChannel.Green), offset(PixelChannel.Blue), offset(PixelChannel.Alpha));
+    }
+
+    /// <summary>Adds up the CIELAB values of a range of pixels.</summary>
+    /// <param name="data">Pixel data.</param>
+    /// <param name="layout">Layout of <paramref name="data"/>.</param>
+    private static LabSums SumLab(ReadOnlySpan<ushort> data, PixelLayout layout)
+    {
+        double sumL = 0, sumA = 0, sumB = 0, sumL2 = 0, sumA2 = 0, sumB2 = 0;
+        for (int o = 0; o < data.Length; o += layout.Stride)
+        {
+            (double l, double a, double b) = RgbToLab(QuantumToByte(data[o + layout.Red]), QuantumToByte(data[o + layout.Green]), QuantumToByte(data[o + layout.Blue]));
+            sumL += l; sumA += a; sumB += b;
+            sumL2 += l * l; sumA2 += a * a; sumB2 += b * b;
+        }
+        return new(sumL, sumA, sumB, sumL2, sumA2, sumB2);
     }
 
     /// <summary>Computes whole-image CIELAB mean and standard deviation. Alpha is ignored, ie fully transparent pixels count with
@@ -194,21 +230,20 @@ public static class SeedVR2ColorMatch
         }
         try
         {
-            double sumL = 0, sumA = 0, sumB = 0, sumL2 = 0, sumA2 = 0, sumB2 = 0;
-            using IUnsafePixelCollection<ushort> pixels = srgb.GetPixelsUnsafe();
-            int stride = (int)pixels.Channels;
-            int ri = ChannelOffset(pixels, PixelChannel.Red), gi = ChannelOffset(pixels, PixelChannel.Green), bi = ChannelOffset(pixels, PixelChannel.Blue);
-            uint width = srgb.Width;
-            int height = (int)srgb.Height;
-            for (int y = 0; y < height; y++)
+            int width = (int)srgb.Width, height = (int)srgb.Height;
+            LabSums[] chunks = new LabSums[(height + RowsPerChunk - 1) / RowsPerChunk];
+            // Each thread gets its own pixel collection, as reading changes the state of the collection.
+            Parallel.For(0, chunks.Length, srgb.GetPixelsUnsafe, (chunk, _, pixels) =>
             {
-                ReadOnlySpan<ushort> row = pixels.GetReadOnlyArea(0, y, width, 1);
-                for (int o = 0; o < row.Length; o += stride)
-                {
-                    (double l, double a, double b) = RgbToLab(QuantumToByte(row[o + ri]), QuantumToByte(row[o + gi]), QuantumToByte(row[o + bi]));
-                    sumL += l; sumA += a; sumB += b;
-                    sumL2 += l * l; sumA2 += a * a; sumB2 += b * b;
-                }
+                int y = chunk * RowsPerChunk;
+                chunks[chunk] = SumLab(pixels.GetReadOnlyArea(0, y, (uint)width, (uint)Math.Min(RowsPerChunk, height - y)), GetLayout(pixels));
+                return pixels;
+            }, pixels => pixels.Dispose());
+            double sumL = 0, sumA = 0, sumB = 0, sumL2 = 0, sumA2 = 0, sumB2 = 0;
+            foreach (LabSums sums in chunks)
+            {
+                sumL += sums.L; sumA += sums.A; sumB += sums.B;
+                sumL2 += sums.L2; sumA2 += sums.A2; sumB2 += sums.B2;
             }
             double n = (double)width * height;
             double meanL = sumL / n, meanA = sumA / n, meanB = sumB / n;
@@ -251,29 +286,33 @@ public static class SeedVR2ColorMatch
         }
         ConvertToSrgb(image);
         using IUnsafePixelCollection<ushort> pixels = image.GetPixelsUnsafe();
-        int stride = (int)pixels.Channels;
-        int ri = ChannelOffset(pixels, PixelChannel.Red), gi = ChannelOffset(pixels, PixelChannel.Green), bi = ChannelOffset(pixels, PixelChannel.Blue);
-        int ai = ChannelOffset(pixels, PixelChannel.Alpha);
+        PixelLayout layout = GetLayout(pixels);
         // Read everything up front and write it back in one SetPixels call. Writing row by row is NOT safe
         // here: a Clone() shares its pixel cache with the original, and ImageMagick's first queued write
         // detaches the clone onto a fresh cache WITHOUT copying the existing pixels, so every row read after
         // that returns uninitialized memory. A single full-image write supplies every pixel, so it is correct
         // whether or not the cache was shared.
         ushort[] data = pixels.ToArray();
-        for (int o = 0; o < data.Length; o += stride)
+        int chunkLength = (int)image.Width * layout.Stride * RowsPerChunk;
+        Parallel.For(0, (data.Length + chunkLength - 1) / chunkLength, chunk =>
         {
-            if (ai >= 0 && data[o + ai] == 0)
+            int start = chunk * chunkLength;
+            Span<ushort> rows = data.AsSpan(start, Math.Min(chunkLength, data.Length - start));
+            for (int o = 0; o < rows.Length; o += layout.Stride)
             {
-                continue;
+                if (layout.Alpha >= 0 && rows[o + layout.Alpha] == 0)
+                {
+                    continue;
+                }
+                (double l, double a, double b) = RgbToLab(QuantumToByte(rows[o + layout.Red]), QuantumToByte(rows[o + layout.Green]), QuantumToByte(rows[o + layout.Blue]));
+                a = Math.Clamp(kA * a + cA, -128.0, 127.0);
+                b = Math.Clamp(kB * b + cB, -128.0, 127.0);
+                LabToRgb(l, a, b, out byte r, out byte g, out byte bl);
+                rows[o + layout.Red] = ByteToQuantum(r);
+                rows[o + layout.Green] = ByteToQuantum(g);
+                rows[o + layout.Blue] = ByteToQuantum(bl);
             }
-            (double l, double a, double b) = RgbToLab(QuantumToByte(data[o + ri]), QuantumToByte(data[o + gi]), QuantumToByte(data[o + bi]));
-            a = Math.Clamp(kA * a + cA, -128.0, 127.0);
-            b = Math.Clamp(kB * b + cB, -128.0, 127.0);
-            LabToRgb(l, a, b, out byte r, out byte g, out byte bl);
-            data[o + ri] = ByteToQuantum(r);
-            data[o + gi] = ByteToQuantum(g);
-            data[o + bi] = ByteToQuantum(bl);
-        }
+        });
         pixels.SetPixels(data);
         return true;
     }
